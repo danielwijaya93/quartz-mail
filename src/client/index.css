@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#f8fafc, #0f1115);
+  --surface: light-dark(#ffffff, #16181d);
+  --surface-hover: light-dark(#f1f5f9, #1f222a);
+  --surface-active: light-dark(#e8f0fe, #1e293b);
+  --surface-unread: light-dark(#ffffff, #1a1d24);
+  --surface-read: light-dark(#f4f6fa, #13151a);
+  --border: light-dark(#e2e8f0, #272a34);
+  --fg: light-dark(#0f172a, #f1f5f9);
+  --fg-muted: light-dark(#64748b, #94a3b8);
+  --fg-subtle: light-dark(#94a3b8, #64748b);
+  --accent: light-dark(#2563eb, #60a5fa);
+  --accent-bg: light-dark(#dbeafe, #1e3a5f);
+  --danger: light-dark(#dc2626, #f87171);
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+
+/* Native <dialog> scroll containment per Modern Web Guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
