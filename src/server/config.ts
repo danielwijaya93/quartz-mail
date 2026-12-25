@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ContactAlias } from '../shared/config-types.js';
 
+export const APP_VERSION = '0.1.0';
+
 export interface ServerConfig {
   port: number;
   host: string;
@@ -31,9 +33,7 @@ export function parseAliases(raw: string | undefined, accountEmail: string, defa
     return DEFAULT_ALIASES.map((a) =>
       a.shorthand === 'me'
         ? { ...a, email: accountEmail }
-        : a.email.includes('@')
-          ? a
-          : { ...a, email: `${a.shorthand}@${defaultDomain}` },
+        : { ...a, email: `${a.shorthand}@${defaultDomain}` },
     );
   }
   try {
@@ -49,7 +49,6 @@ export function parseAliases(raw: string | undefined, accountEmail: string, defa
         }));
     }
   } catch {
-    // Support simple comma-separated format: "quartz:quartz@example.internal,macmini:macmini@example.internal"
     return raw
       .split(',')
       .map((pair) => pair.trim())
@@ -65,30 +64,123 @@ export function parseAliases(raw: string | undefined, accountEmail: string, defa
   return DEFAULT_ALIASES;
 }
 
-export function loadServerConfig(): ServerConfig {
-  const port = Number.parseInt(process.env.PORT ?? '8505', 10) || 8505;
-  const host = process.env.HOST ?? '127.0.0.1';
-  const basePath = normalizeBasePath(process.env.BASE_PATH ?? '/mail');
-  const stalwartInternalUrl = (process.env.STALWART_INTERNAL_URL ?? 'http://127.0.0.1:8080').replace(/\/+$/, '');
-  const jmapUsername = (process.env.QUARTZ_MAIL_USERNAME ?? 'user@example.internal').trim();
+export interface CliFlags {
+  host?: string;
+  port?: string;
+  basePath?: string;
+  stalwartUrl?: string;
+  username?: string;
+  passwordFile?: string;
+  defaultDomain?: string;
+  aliases?: string;
+  help?: boolean;
+  version?: boolean;
+}
+
+export function parseCliArgs(argv: string[]): CliFlags {
+  const flags: CliFlags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '-h' || arg === '--help') {
+      flags.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      flags.version = true;
+    } else if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      const val = eq >= 0 ? arg.slice(eq + 1) : argv[++i];
+      if (val === undefined) continue;
+      switch (key) {
+        case 'host':
+          flags.host = val;
+          break;
+        case 'port':
+          flags.port = val;
+          break;
+        case 'base-path':
+          flags.basePath = val;
+          break;
+        case 'stalwart-url':
+        case 'jmap-url':
+          flags.stalwartUrl = val;
+          break;
+        case 'username':
+          flags.username = val;
+          break;
+        case 'password-file':
+          flags.passwordFile = val;
+          break;
+        case 'default-domain':
+          flags.defaultDomain = val;
+          break;
+        case 'aliases':
+          flags.aliases = val;
+          break;
+      }
+    }
+  }
+  return flags;
+}
+
+export function formatHelpText(): string {
+  return `quartz-mail v${APP_VERSION} — Modern Gmail-style JMAP webmail for Stalwart
+
+Usage:
+  quartz-mail [options]
+
+Options:
+  --host <addr>             Bind address (default: HOST or 127.0.0.1)
+  --port <num>              Listen port (default: PORT or 8505)
+  --base-path <path>        URL base path (default: BASE_PATH or /mail)
+  --stalwart-url <url>      Upstream JMAP server URL (default: STALWART_INTERNAL_URL or http://127.0.0.1:8080)
+  --username <email>        JMAP account email (default: QUARTZ_MAIL_USERNAME or user@example.internal)
+  --password-file <path>    Path to 0600 password file (default: QUARTZ_MAIL_PASSWORD_FILE)
+  --default-domain <dom>    Default shorthand domain (default: domain of --username)
+  --aliases <spec>          JSON array or comma-separated short:email aliases
+  -v, --version             Print version and exit
+  -h, --help                Show this help and exit
+`;
+}
+
+export function loadServerConfig(argv: string[] = process.argv.slice(2)): ServerConfig {
+  const cli = parseCliArgs(argv);
+  if (cli.version) {
+    console.log(APP_VERSION);
+    process.exit(0);
+  }
+  if (cli.help) {
+    console.log(formatHelpText());
+    process.exit(0);
+  }
+
+  const port = Number.parseInt(cli.port ?? process.env.PORT ?? '8505', 10) || 8505;
+  const host = cli.host ?? process.env.HOST ?? '127.0.0.1';
+  const basePath = normalizeBasePath(cli.basePath ?? process.env.BASE_PATH ?? '/mail');
+  const stalwartInternalUrl = (
+    cli.stalwartUrl ??
+    process.env.STALWART_INTERNAL_URL ??
+    'http://127.0.0.1:8080'
+  ).replace(/\/+$/, '');
+  const jmapUsername = (cli.username ?? process.env.QUARTZ_MAIL_USERNAME ?? 'user@example.internal').trim();
   const defaultDomain = (
+    cli.defaultDomain ??
     process.env.QUARTZ_MAIL_DEFAULT_DOMAIN ??
     (jmapUsername.includes('@') ? jmapUsername.split('@')[1] : 'example.internal')
   )!.trim();
 
   let jmapPassword = (process.env.QUARTZ_MAIL_PASSWORD ?? '').trim();
-  const passwordFile = process.env.QUARTZ_MAIL_PASSWORD_FILE?.trim();
+  const passwordFile = (cli.passwordFile ?? process.env.QUARTZ_MAIL_PASSWORD_FILE)?.trim();
   if (!jmapPassword && passwordFile) {
     jmapPassword = readFileSync(passwordFile, 'utf8').trim();
   }
 
   if (!jmapPassword) {
     throw new Error(
-      'Missing JMAP password: set QUARTZ_MAIL_PASSWORD_FILE (recommended, 0600) or QUARTZ_MAIL_PASSWORD.',
+      'Missing JMAP password: pass --password-file <path> or set QUARTZ_MAIL_PASSWORD_FILE (0600) or QUARTZ_MAIL_PASSWORD.',
     );
   }
 
-  const aliases = parseAliases(process.env.QUARTZ_MAIL_ALIASES, jmapUsername, defaultDomain);
+  const aliases = parseAliases(cli.aliases ?? process.env.QUARTZ_MAIL_ALIASES, jmapUsername, defaultDomain);
   const clientDistDir = resolve(process.env.CLIENT_DIST_DIR ?? 'dist/client');
 
   return {

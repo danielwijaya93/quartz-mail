@@ -6,6 +6,13 @@ import { loadServerConfig, type ServerConfig } from './config.js';
 import { csrfMiddleware } from './auth.js';
 import { createJmapProxyRoutes } from './jmap-proxy.js';
 
+export interface EmbeddedAsset {
+  contentType: string;
+  base64: string;
+}
+
+export type EmbeddedAssetMap = Record<string, EmbeddedAsset>;
+
 const MIME_BY_EXT: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -19,7 +26,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-export function createApp(config: ServerConfig): Hono {
+export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMap): Hono {
   const root = new Hono();
   const basePath = config.basePath; // '' or '/mail'
 
@@ -29,11 +36,35 @@ export function createApp(config: ServerConfig): Hono {
 
   subApp.get('/healthz', (c) => c.json({ ok: true }));
 
-  // Serve built SPA static assets & SPA fallback
+  // Serve SPA static assets (embedded in standalone binary, or from dist/client on disk)
   subApp.get('*', (c) => {
     const reqPath = c.req.path;
     const relPath = basePath && reqPath.startsWith(basePath) ? reqPath.slice(basePath.length) : reqPath;
     const cleanRel = relPath.replace(/^\/+/, '');
+
+    if (embeddedAssets) {
+      const asset = cleanRel ? embeddedAssets[cleanRel] : undefined;
+      if (asset) {
+        const isHashed = cleanRel.startsWith('assets/');
+        return new Response(Buffer.from(asset.base64, 'base64'), {
+          status: 200,
+          headers: {
+            'Content-Type': asset.contentType,
+            'Cache-Control': isHashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+          },
+        });
+      }
+      const indexAsset = embeddedAssets['index.html'];
+      if (indexAsset) {
+        return new Response(Buffer.from(indexAsset.base64, 'base64'), {
+          status: 200,
+          headers: {
+            'Content-Type': indexAsset.contentType,
+            'Cache-Control': 'no-cache',
+          },
+        });
+      }
+    }
 
     if (cleanRel) {
       const candidate = resolve(config.clientDistDir, cleanRel);
@@ -75,12 +106,24 @@ export function createApp(config: ServerConfig): Hono {
   return root;
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]).endsWith('index.ts') ||
-  (process.argv[1] && resolve(process.argv[1]).endsWith('index.js'));
-
-if (isMain && !process.env.VITEST) {
+export function startServer(embeddedAssets?: EmbeddedAssetMap): void {
   const config = loadServerConfig();
-  const app = createApp(config);
+  const app = createApp(config, embeddedAssets);
+
+  // Native Bun.serve when running as a compiled Bun binary
+  const bunGlobal = (globalThis as { Bun?: { serve: (opts: Record<string, unknown>) => unknown } }).Bun;
+  if (bunGlobal) {
+    bunGlobal.serve({
+      fetch: app.fetch,
+      port: config.port,
+      hostname: config.host,
+      // Keep SSE streams alive indefinitely
+      idleTimeout: 0,
+    });
+    console.log(`quartz-mail listening on http://${config.host}:${config.port}${config.basePath || '/'}`);
+    return;
+  }
+
   const server = serve(
     {
       fetch: app.fetch,
@@ -95,4 +138,12 @@ if (isMain && !process.env.VITEST) {
   if ('requestTimeout' in server) {
     (server as { requestTimeout: number }).requestTimeout = 0;
   }
+}
+
+const isMain =
+  (process.argv[1] && resolve(process.argv[1]).endsWith('index.ts')) ||
+  (process.argv[1] && resolve(process.argv[1]).endsWith('index.js'));
+
+if (isMain && !process.env.VITEST) {
+  startServer();
 }
