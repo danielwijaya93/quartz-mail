@@ -1,0 +1,280 @@
+import { useEffect, useState } from 'react';
+import {
+  Archive,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Forward,
+  Mail,
+  Reply,
+  ReplyAll,
+  Trash2,
+} from 'lucide-react';
+import type { ClientConfig } from '../../shared/config-types.js';
+import type { EmailBodyPart, EmailFull, Mailbox } from '../../shared/jmap-types.js';
+import type { JmapClient } from '../jmap/client.js';
+import { computeReplyRecipients, type ComposePayload } from '../jmap/compose.js';
+import { resolveDisplayContact } from '../utils/contacts.js';
+import { ComposerForm } from './ComposerForm.js';
+import { MessageCard } from './MessageCard.js';
+
+interface ThreadViewProps {
+  threadId: string;
+  emails: EmailFull[];
+  loading: boolean;
+  config: ClientConfig;
+  client: JmapClient;
+  mailboxes: Mailbox[];
+  expandedIds: Set<string>;
+  loadingBodyIds: Set<string>;
+  hasPrev: boolean;
+  hasNext: boolean;
+  replyTrigger: number;
+  onBack: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+  onArchive: () => void;
+  onTrash: () => void;
+  onMarkUnread: () => void;
+  onToggleExpand: (emailId: string) => void;
+  onExpandOrCollapseAll: () => void;
+  onToggleStarMessage: (emailId: string) => void;
+  onLoadFullBody: (emailId: string) => void;
+  onSend: (payload: ComposePayload) => Promise<void>;
+  onPreviewAttachment: (att: EmailBodyPart) => void;
+}
+
+type ReplyMode = 'reply' | 'reply-all' | 'forward';
+
+export function ThreadView({
+  threadId,
+  emails,
+  loading,
+  config,
+  client,
+  mailboxes,
+  expandedIds,
+  loadingBodyIds,
+  hasPrev,
+  hasNext,
+  replyTrigger,
+  onBack,
+  onPrev,
+  onNext,
+  onArchive,
+  onTrash,
+  onMarkUnread,
+  onToggleExpand,
+  onExpandOrCollapseAll,
+  onToggleStarMessage,
+  onLoadFullBody,
+  onSend,
+  onPreviewAttachment,
+}: ThreadViewProps) {
+  const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
+
+  // Reset inline reply when switching threads
+  useEffect(() => {
+    setReplyState(null);
+  }, [threadId]);
+
+  // Open inline reply when 'r' shortcut is pressed
+  useEffect(() => {
+    if (replyTrigger > 0 && emails.length > 0) {
+      setReplyState({ mode: 'reply', target: emails[emails.length - 1]! });
+    }
+  }, [replyTrigger, emails]);
+
+  const latest = emails[emails.length - 1];
+  const subject = emails[0]?.subject?.trim() || '(no subject)';
+  const allExpanded = emails.length > 0 && emails.every((e) => expandedIds.has(e.id));
+
+  // Collect mailbox chips for this thread
+  const threadMailboxNames = mailboxes
+    .filter((mb) => emails.some((e) => e.mailboxIds[mb.id]))
+    .map((mb) => mb.name);
+
+  const buildReplyInitials = (mode: ReplyMode, target: EmailFull) => {
+    const baseSubject = target.subject?.trim() || '';
+    if (mode === 'forward') {
+      const fwdSubj = /^fwd:/i.test(baseSubject) ? baseSubject : `Fwd: ${baseSubject}`;
+      return { to: '', cc: '', subject: fwdSubj, body: '', replyToEmail: undefined };
+    }
+    const { to, cc } = computeReplyRecipients(target, config.accountEmail, mode);
+    const toStr = to.map((a) => resolveDisplayContact(a, config).shorthand).join(', ');
+    const ccStr = cc.map((a) => resolveDisplayContact(a, config).shorthand).join(', ');
+    const reSubj = /^re:/i.test(baseSubject) ? baseSubject : `Re: ${baseSubject}`;
+    return { to: toStr, cc: ccStr, subject: reSubj, body: '', replyToEmail: target };
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-[var(--surface)]">
+      {/* Sticky action bar */}
+      <div className="flex items-center gap-1.5 px-4 py-2 border-b border-[var(--border)] shrink-0 bg-[var(--surface)]">
+        <button
+          type="button"
+          onClick={onBack}
+          title="Back to list (Esc)"
+          className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+        </button>
+
+        <div className="h-4 w-px bg-[var(--border)] mx-1" />
+
+        <button
+          type="button"
+          onClick={onArchive}
+          title="Archive (e)"
+          className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+        >
+          <Archive className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onTrash}
+          title="Delete (#)"
+          className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
+        >
+          <Trash2 className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onMarkUnread}
+          title="Mark as unread"
+          className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+        >
+          <Mail className="w-4 h-4" />
+        </button>
+
+        <div className="ml-auto flex items-center gap-1">
+          {emails.length > 1 && (
+            <button
+              type="button"
+              onClick={onExpandOrCollapseAll}
+              title={allExpanded ? 'Collapse all' : 'Expand all'}
+              className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+            >
+              {allExpanded ? <ChevronsDownUp className="w-4 h-4" /> : <ChevronsUpDown className="w-4 h-4" />}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!hasPrev}
+            onClick={onPrev}
+            title="Newer conversation"
+            className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] disabled:opacity-30 cursor-pointer"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!hasNext}
+            onClick={onNext}
+            title="Older conversation"
+            className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] disabled:opacity-30 cursor-pointer"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable conversation body */}
+      <div className="flex-1 overflow-y-auto">
+        {loading && emails.length === 0 ? (
+          <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversation…</div>
+        ) : (
+          <div className="max-w-4xl mx-auto pb-16">
+            {/* Subject Header + Mailbox chips */}
+            <div className="px-5 pt-5 pb-3 flex flex-wrap items-center gap-2.5 border-b border-[var(--border)]">
+              <h1 className="text-xl font-medium text-[var(--fg)]">{subject}</h1>
+              {threadMailboxNames.map((name) => (
+                <span
+                  key={name}
+                  className="px-2 py-0.5 rounded text-xs font-medium bg-[var(--surface-hover)] text-[var(--fg-muted)]"
+                >
+                  {name}
+                </span>
+              ))}
+            </div>
+
+            {/* Stacked Messages */}
+            <div>
+              {emails.map((email) => (
+                <MessageCard
+                  key={email.id}
+                  email={email}
+                  config={config}
+                  client={client}
+                  expanded={expandedIds.has(email.id)}
+                  loadingBody={loadingBodyIds.has(email.id)}
+                  onToggleExpand={() => onToggleExpand(email.id)}
+                  onToggleStar={() => onToggleStarMessage(email.id)}
+                  onReply={(target) => setReplyState({ mode: 'reply', target })}
+                  onLoadFullBody={() => onLoadFullBody(email.id)}
+                  onPreviewAttachment={onPreviewAttachment}
+                />
+              ))}
+            </div>
+
+            {/* Bottom Gmail-style Reply / Reply All / Forward actions or Inline Composer */}
+            {latest && (
+              <div className="px-5 pt-4">
+                {replyState ? (
+                  (() => {
+                    const init = buildReplyInitials(replyState.mode, replyState.target);
+                    return (
+                      <ComposerForm
+                        key={`${replyState.mode}-${replyState.target.id}`}
+                        config={config}
+                        client={client}
+                        initialTo={init.to}
+                        initialCc={init.cc}
+                        initialSubject={init.subject}
+                        initialBody={init.body}
+                        replyToEmail={init.replyToEmail}
+                        hideSubject={replyState.mode !== 'forward'}
+                        autoFocusBody
+                        onSend={onSend}
+                        onCancel={() => setReplyState(null)}
+                      />
+                    );
+                  })()
+                ) : (
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setReplyState({ mode: 'reply', target: latest })}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] transition-colors cursor-pointer"
+                    >
+                      <Reply className="w-4 h-4" />
+                      Reply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReplyState({ mode: 'reply-all', target: latest })}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] transition-colors cursor-pointer"
+                    >
+                      <ReplyAll className="w-4 h-4" />
+                      Reply all
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReplyState({ mode: 'forward', target: latest })}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] transition-colors cursor-pointer"
+                    >
+                      <Forward className="w-4 h-4" />
+                      Forward
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

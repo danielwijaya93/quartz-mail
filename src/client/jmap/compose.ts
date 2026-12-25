@@ -1,0 +1,240 @@
+import { marked } from 'marked';
+import {
+  JMAP_CORE,
+  JMAP_MAIL,
+  JMAP_SUBMISSION,
+  type EmailAddress,
+  type EmailFull,
+  type Identity,
+  type Mailbox,
+} from '../../shared/jmap-types.js';
+import { JmapError, type JmapClient } from './client.js';
+
+const MAX_REFERENCES = 20;
+
+export interface UploadedAttachment {
+  blobId: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+export interface ComposePayload {
+  to: EmailAddress[];
+  cc?: EmailAddress[];
+  subject: string;
+  markdownBody: string;
+  attachments?: UploadedAttachment[];
+  replyToEmail?: EmailFull;
+}
+
+/**
+ * RFC 8621 requires bare message-IDs without angle brackets (`abc@host`, not `<abc@host>`).
+ * Stalwart double-wraps angle brackets if they are included, breaking threading.
+ */
+export function stripAngleBrackets(id: string): string {
+  return id.trim().replace(/^<+/, '').replace(/>+$/, '').trim();
+}
+
+export function buildThreadingHeaders(replyToEmail?: EmailFull): {
+  inReplyTo?: string[];
+  references?: string[];
+} {
+  if (!replyToEmail) return {};
+  const parentMsgId = replyToEmail.messageId?.[0] ? stripAngleBrackets(replyToEmail.messageId[0]) : '';
+  if (!parentMsgId) return {};
+
+  const existingRefs = (replyToEmail.references ?? []).map(stripAngleBrackets).filter(Boolean);
+  const combined = [...existingRefs];
+  if (!combined.includes(parentMsgId)) {
+    combined.push(parentMsgId);
+  }
+
+  // Cap references at 20 entries: keep root message + most recent 19
+  const capped =
+    combined.length > MAX_REFERENCES
+      ? [combined[0]!, ...combined.slice(-(MAX_REFERENCES - 1))]
+      : combined;
+
+  return {
+    inReplyTo: [parentMsgId],
+    references: capped,
+  };
+}
+
+export function computeReplyRecipients(
+  email: EmailFull,
+  selfEmail: string,
+  mode: 'reply' | 'reply-all',
+): { to: EmailAddress[]; cc: EmailAddress[] } {
+  const selfLower = selfEmail.toLowerCase();
+  const primary = email.replyTo?.[0] ?? email.from?.[0];
+
+  if (mode === 'reply') {
+    if (primary && primary.email.toLowerCase() !== selfLower) {
+      return { to: [primary], cc: [] };
+    }
+    // Replying to own sent message: reply to the original `to` recipients
+    const fallbackTo = (email.to ?? []).filter((a) => a.email.toLowerCase() !== selfLower);
+    return { to: fallbackTo.length > 0 ? fallbackTo : primary ? [primary] : [], cc: [] };
+  }
+
+  const seen = new Set<string>([selfLower]);
+  const to: EmailAddress[] = [];
+  const cc: EmailAddress[] = [];
+
+  for (const addr of [primary, ...(email.to ?? [])]) {
+    if (!addr?.email) continue;
+    const key = addr.email.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      to.push(addr);
+    }
+  }
+
+  for (const addr of email.cc ?? []) {
+    if (!addr?.email) continue;
+    const key = addr.email.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      cc.push(addr);
+    }
+  }
+
+  return { to, cc };
+}
+
+export function renderMarkdownToEmailHtml(markdown: string): string {
+  const html = marked.parse(markdown, { async: false, gfm: true, breaks: true }) as string;
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${html}</div>`;
+}
+
+export function buildDraftAndSubmissionCalls(
+  accountId: string,
+  from: EmailAddress,
+  identityId: string,
+  draftsMailboxId: string,
+  sentMailboxId: string,
+  payload: ComposePayload,
+): [string, Record<string, unknown>, string][] {
+  const textBody = payload.markdownBody;
+  const htmlBody = renderMarkdownToEmailHtml(payload.markdownBody);
+  const threading = buildThreadingHeaders(payload.replyToEmail);
+
+  const emailCreate: Record<string, unknown> = {
+    mailboxIds: { [draftsMailboxId]: true },
+    keywords: { $draft: true, $seen: true },
+    from: [from],
+    to: payload.to,
+    ...(payload.cc && payload.cc.length > 0 ? { cc: payload.cc } : {}),
+    subject: payload.subject,
+    ...threading,
+    bodyStructure: {
+      type: 'multipart/alternative',
+      subParts: [
+        { partId: 'text', type: 'text/plain' },
+        { partId: 'html', type: 'text/html' },
+      ],
+    },
+    bodyValues: {
+      text: { value: textBody },
+      html: { value: htmlBody },
+    },
+  };
+
+  if (payload.attachments && payload.attachments.length > 0) {
+    emailCreate.attachments = payload.attachments.map((att) => ({
+      blobId: att.blobId,
+      name: att.name,
+      type: att.type || 'application/octet-stream',
+      disposition: 'attachment',
+    }));
+  }
+
+  return [
+    [
+      'Email/set',
+      {
+        accountId,
+        create: { draft: emailCreate },
+      },
+      'e',
+    ],
+    [
+      'EmailSubmission/set',
+      {
+        accountId,
+        create: {
+          sub: {
+            identityId,
+            emailId: '#draft',
+          },
+        },
+        onSuccessUpdateEmail: {
+          '#sub': {
+            mailboxIds: { [sentMailboxId]: true },
+            'keywords/$draft': null,
+            'keywords/$seen': true,
+          },
+        },
+      },
+      's',
+    ],
+  ];
+}
+
+export async function sendEmail(
+  client: JmapClient,
+  mailboxes: Mailbox[],
+  identities: Identity[],
+  accountEmail: string,
+  payload: ComposePayload,
+): Promise<string> {
+  if (payload.to.length === 0) {
+    throw new JmapError('At least one recipient is required');
+  }
+
+  const draftsId = mailboxes.find((m) => m.role === 'drafts')?.id;
+  const sentId = mailboxes.find((m) => m.role === 'sent')?.id;
+  if (!draftsId || !sentId) {
+    throw new JmapError('Account is missing Drafts or Sent mailbox');
+  }
+
+  const identity =
+    identities.find((id) => id.email.toLowerCase() === accountEmail.toLowerCase()) ?? identities[0];
+  if (!identity) {
+    throw new JmapError('No JMAP sending identity found for this account');
+  }
+
+  const calls = buildDraftAndSubmissionCalls(
+    client.accountId,
+    { name: identity.name || undefined, email: identity.email },
+    identity.id,
+    draftsId,
+    sentId,
+    payload,
+  );
+
+  const res = await client.call(calls, [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION]);
+
+  const emailRes = res.methodResponses.find((r) => r[2] === 'e')?.[1] as
+    | { created?: { draft?: { id: string } }; notCreated?: Record<string, unknown> }
+    | undefined;
+  const subRes = res.methodResponses.find((r) => r[2] === 's')?.[1] as
+    | { created?: { sub?: { id: string } }; notCreated?: Record<string, unknown> }
+    | undefined;
+
+  if (emailRes?.notCreated?.draft) {
+    throw new JmapError('Failed to create email draft', 'notCreated', emailRes.notCreated.draft);
+  }
+  if (subRes?.notCreated?.sub) {
+    // Clean up failed draft so it does not silently strand
+    const createdDraftId = emailRes?.created?.draft?.id;
+    if (createdDraftId) {
+      await client.updateEmails({}, [createdDraftId]).catch(() => {});
+    }
+    throw new JmapError('Email submission rejected by server', 'notSubmitted', subRes.notCreated.sub);
+  }
+
+  return emailRes?.created?.draft?.id ?? '';
+}
