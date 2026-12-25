@@ -104,6 +104,34 @@ export async function fetchWithManualRedirects(
   throw new Error('Too many redirects from upstream JMAP server');
 }
 
+export function limitUploadStream(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): ReadableStream<Uint8Array> | null {
+  if (!body) return body;
+  const reader = body.getReader();
+  let total = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.error(new Error(`Upload exceeds max size (${maxBytes} bytes)`));
+        await reader.cancel().catch(() => undefined);
+        return;
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
 export function createJmapProxyRoutes(config: ServerConfig): Hono {
   const app = new Hono();
   let sessionCache: UpstreamSessionCache | null = null;
@@ -211,6 +239,10 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       const expanded = expandUrlTemplate(session.uploadUrl, { accountId });
       const upstreamUrl = rewriteUpstreamToInternal(expanded, config.stalwartInternalUrl);
 
+      // Enforce the size cap on the actual stream, not just the optional
+      // Content-Length header (chunked uploads may omit it entirely).
+      const limitedBody = limitUploadStream(c.req.raw.body, maxSizeUpload);
+
       const res = await fetch(upstreamUrl, {
         method: 'POST',
         headers: {
@@ -218,7 +250,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
           'Content-Type': c.req.header('content-type') || 'application/octet-stream',
           ...(contentLength > 0 ? { 'Content-Length': String(contentLength) } : {}),
         },
-        body: c.req.raw.body,
+        body: limitedBody,
         // @ts-expect-error Node 22+ fetch streaming request body
         duplex: 'half',
         signal: c.req.raw.signal,

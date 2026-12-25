@@ -54,7 +54,7 @@ export function resolveDisplayContact(addr: EmailAddress | undefined | null, con
     };
   }
 
-  // If on the default domain (e.g. foo@q.network), show bare local-part as shorthand
+  // If on the default domain (e.g. foo@example.com), show bare local-part as shorthand
   const domainSuffix = `@${config.defaultDomain.toLowerCase()}`;
   if (rawEmail.endsWith(domainSuffix)) {
     const local = rawEmail.slice(0, -domainSuffix.length);
@@ -80,8 +80,8 @@ export function resolveDisplayContact(addr: EmailAddress | undefined | null, con
 /**
  * Expands a single shorthand token or email address into a full email address.
  * Examples:
- *  - "quartz" -> "quartz@q.network" (via alias or defaultDomain)
- *  - "macmini" -> "macmini@q.network"
+ *  - "quartz" -> "quartz@example.com" (via alias or defaultDomain)
+ *  - "macmini" -> "macmini@example.com"
  *  - "user@example.com" -> "user@example.com"
  *  - "Name <user@example.com>" -> "user@example.com"
  */

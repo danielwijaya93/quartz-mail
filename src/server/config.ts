@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ContactAlias } from '../shared/config-types.js';
 
@@ -11,16 +11,30 @@ export interface ServerConfig {
   stalwartInternalUrl: string;
   jmapUsername: string;
   jmapPassword: string;
+  allowedTailnetUsers: string[];
+  tailnetUserHeader: string;
   defaultDomain: string;
   aliases: ContactAlias[];
   clientDistDir: string;
 }
 
 const DEFAULT_ALIASES: ContactAlias[] = [
-  { shorthand: 'quartz', email: 'quartz@q.network', label: 'Quartz', color: '#6366f1' },
-  { shorthand: 'macmini', email: 'macmini@q.network', label: 'Mac Mini', color: '#0ea5e9' },
-  { shorthand: 'me', email: 'daniel@q.network', label: 'me', color: '#10b981' },
+  { shorthand: 'quartz', email: 'quartz@example.com', label: 'Quartz', color: '#6366f1' },
+  { shorthand: 'macmini', email: 'macmini@example.com', label: 'Mac Mini', color: '#0ea5e9' },
+  { shorthand: 'me', email: 'user@example.com', label: 'me', color: '#10b981' },
 ];
+
+export const TAILNET_USER_HEADER = 'tailscale-user-login';
+
+export function parseAllowedTailnetUsers(raw: string | undefined): string[] {
+  if (!raw?.trim()) return [];
+  const seen = new Set<string>();
+  for (const part of raw.split(',')) {
+    const user = part.trim().toLowerCase();
+    if (user) seen.add(user);
+  }
+  return [...seen];
+}
 
 export function normalizeBasePath(raw: string | undefined): string {
   const trimmed = (raw ?? '/mail').trim();
@@ -71,6 +85,7 @@ export interface CliFlags {
   stalwartUrl?: string;
   username?: string;
   passwordFile?: string;
+  allowedTailnetUsers?: string;
   defaultDomain?: string;
   aliases?: string;
   help?: boolean;
@@ -116,6 +131,9 @@ export function parseCliArgs(argv: string[]): CliFlags {
         case 'aliases':
           flags.aliases = val;
           break;
+        case 'allowed-tailnet-users':
+          flags.allowedTailnetUsers = val;
+          break;
       }
     }
   }
@@ -133,10 +151,11 @@ Options:
   --port <num>              Listen port (default: PORT or 8505)
   --base-path <path>        URL base path (default: BASE_PATH or /mail)
   --stalwart-url <url>      Upstream JMAP server URL (default: STALWART_INTERNAL_URL or http://127.0.0.1:8080)
-  --username <email>        JMAP account email (default: QUARTZ_MAIL_USERNAME or daniel@q.network)
+  --username <email>        JMAP account email (default: QUARTZ_MAIL_USERNAME; required in practice - set it explicitly)
   --password-file <path>    Path to 0600 password file (default: QUARTZ_MAIL_PASSWORD_FILE)
   --default-domain <dom>    Default shorthand domain (default: domain of --username)
   --aliases <spec>          JSON array or comma-separated short:email aliases
+  --allowed-tailnet-users   Comma-separated Tailscale logins allowed to use the BFF (default: QUARTZ_MAIL_ALLOWED_TAILNET_USERS; empty = tailnet-auto, any tailnet device can act as --username)
   -v, --version             Print version and exit
   -h, --help                Show this help and exit
 `;
@@ -161,16 +180,27 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     process.env.STALWART_INTERNAL_URL ??
     'http://127.0.0.1:8080'
   ).replace(/\/+$/, '');
-  const jmapUsername = (cli.username ?? process.env.QUARTZ_MAIL_USERNAME ?? 'daniel@q.network').trim();
+  const jmapUsername = (cli.username ?? process.env.QUARTZ_MAIL_USERNAME ?? 'user@example.com').trim();
   const defaultDomain = (
     cli.defaultDomain ??
     process.env.QUARTZ_MAIL_DEFAULT_DOMAIN ??
-    (jmapUsername.includes('@') ? jmapUsername.split('@')[1] : 'q.network')
+    (jmapUsername.includes('@') ? jmapUsername.split('@')[1] : 'example.com')
   )!.trim();
 
   let jmapPassword = (process.env.QUARTZ_MAIL_PASSWORD ?? '').trim();
+  if (jmapPassword) {
+    console.warn(
+      'WARNING: QUARTZ_MAIL_PASSWORD is set in the environment. Prefer a 0600 password file (--password-file / QUARTZ_MAIL_PASSWORD_FILE) so the secret does not leak via process listings or unit files.',
+    );
+  }
   const passwordFile = (cli.passwordFile ?? process.env.QUARTZ_MAIL_PASSWORD_FILE)?.trim();
   if (!jmapPassword && passwordFile) {
+    const st = statSync(passwordFile);
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error(
+        `Password file ${passwordFile} has loose permissions (${(st.mode & 0o777).toString(8).padStart(3, '0')}); run: chmod 600 ${passwordFile}`,
+      );
+    }
     jmapPassword = readFileSync(passwordFile, 'utf8').trim();
   }
 
@@ -190,6 +220,10 @@ export function loadServerConfig(argv: string[] = process.argv.slice(2)): Server
     stalwartInternalUrl,
     jmapUsername,
     jmapPassword,
+    allowedTailnetUsers: parseAllowedTailnetUsers(
+      cli.allowedTailnetUsers ?? process.env.QUARTZ_MAIL_ALLOWED_TAILNET_USERS,
+    ),
+    tailnetUserHeader: TAILNET_USER_HEADER,
     defaultDomain,
     aliases,
     clientDistDir,

@@ -22,7 +22,7 @@ describe('BFF JMAP proxy security & URL rewriting', () => {
 
   it('rewrites public Stalwart URLs to internal localhost target', () => {
     expect(
-      rewriteUpstreamToInternal('https://dw-yoga.tail67cef1.ts.net/jmap/api', 'http://127.0.0.1:8080'),
+      rewriteUpstreamToInternal('https://laptop.tail999.ts.net/jmap/api', 'http://127.0.0.1:8080'),
     ).toBe('http://127.0.0.1:8080/jmap/api');
 
     expect(rewriteUpstreamToInternal('/jmap/session', 'http://127.0.0.1:8080')).toBe(
@@ -54,11 +54,11 @@ describe('BFF JMAP proxy security & URL rewriting', () => {
       capabilities: {},
       accounts: {},
       primaryAccounts: {},
-      username: 'daniel@q.network',
-      apiUrl: 'https://dw-yoga.tail67cef1.ts.net/jmap/api',
-      uploadUrl: 'https://dw-yoga.tail67cef1.ts.net/jmap/upload/{accountId}/',
-      downloadUrl: 'https://dw-yoga.tail67cef1.ts.net/jmap/download/{accountId}/{blobId}/{name}',
-      eventSourceUrl: 'https://dw-yoga.tail67cef1.ts.net/jmap/events{?types,closeafter,ping}',
+      username: 'user@example.internal',
+      apiUrl: 'https://laptop.tail999.ts.net/jmap/api',
+      uploadUrl: 'https://laptop.tail999.ts.net/jmap/upload/{accountId}/',
+      downloadUrl: 'https://laptop.tail999.ts.net/jmap/download/{accountId}/{blobId}/{name}',
+      eventSourceUrl: 'https://laptop.tail999.ts.net/jmap/events{?types,closeafter,ping}',
       state: 's1',
     };
     const rewritten = rewriteSessionForClient(raw, '/mail');
@@ -77,21 +77,21 @@ describe('BFF JMAP proxy security & URL rewriting', () => {
   });
 
   it('blocks cross-origin mutating requests in CSRF check', () => {
-    const evil = new Request('https://dw-yoga.tail67cef1.ts.net/mail/api/jmap/api', {
+    const evil = new Request('https://laptop.tail999.ts.net/mail/api/jmap/api', {
       method: 'POST',
       headers: {
-        Host: 'dw-yoga.tail67cef1.ts.net',
+        Host: 'laptop.tail999.ts.net',
         Origin: 'https://evil.example',
         'Sec-Fetch-Site': 'cross-site',
       },
     });
     expect(isSameOriginRequest(evil)).toBe(false);
 
-    const good = new Request('https://dw-yoga.tail67cef1.ts.net/mail/api/jmap/api', {
+    const good = new Request('https://laptop.tail999.ts.net/mail/api/jmap/api', {
       method: 'POST',
       headers: {
-        Host: 'dw-yoga.tail67cef1.ts.net',
-        Origin: 'https://dw-yoga.tail67cef1.ts.net',
+        Host: 'laptop.tail999.ts.net',
+        Origin: 'https://laptop.tail999.ts.net',
         'Sec-Fetch-Site': 'same-origin',
       },
     });

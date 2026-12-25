@@ -1,3 +1,8 @@
+# Example systemd user unit for quartz-mail.
+# Replace every <placeholder> before installing; do not commit your real
+# username, home path, or password-file location back to the repository.
+# Prefer the standalone binary (ExecStart below) over a node/dist install.
+
 [Unit]
 Description=Quartz Mail — Modern JMAP Webmail
 After=network-online.target stalwart.service
@@ -5,15 +10,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/danielwijaya/quartz-mail
+WorkingDirectory=/opt/quartz-mail
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
 Environment=PORT=8505
 Environment=BASE_PATH=/mail
 Environment=STALWART_INTERNAL_URL=http://127.0.0.1:8080
-Environment=QUARTZ_MAIL_USERNAME=daniel@q.network
-Environment=QUARTZ_MAIL_PASSWORD_FILE=/home/danielwijaya/.quartz/channels/daniel-jmap.password
-ExecStart=/home/danielwijaya/.nvm/versions/node/v24.21.0/bin/node /home/danielwijaya/quartz-mail/dist/server/index.js
+Environment=QUARTZ_MAIL_USERNAME=<you@your-mail-domain>
+Environment=QUARTZ_MAIL_PASSWORD_FILE=/home/<user>/.quartz/channels/jmap.password
+Environment=QUARTZ_MAIL_ALLOWED_TAILNET_USERS=<your-tailnet-login@example.com>
+ExecStart=/usr/local/bin/quartz-mail
 Restart=always
 RestartSec=3
 

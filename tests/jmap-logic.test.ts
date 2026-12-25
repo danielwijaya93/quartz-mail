@@ -13,40 +13,40 @@ import { cleanPreviewSnippet } from '../src/client/utils/format.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../src/client/utils/quotes.js';
 
 const TEST_CONFIG: ClientConfig = {
-  accountEmail: 'daniel@q.network',
-  defaultDomain: 'q.network',
+  accountEmail: 'user@example.internal',
+  defaultDomain: 'example.internal',
   basePath: '/mail',
   aliases: [
-    { shorthand: 'quartz', email: 'quartz@q.network', label: 'Quartz', color: '#6366f1' },
-    { shorthand: 'macmini', email: 'macmini@q.network', label: 'Mac Mini', color: '#0ea5e9' },
-    { shorthand: 'me', email: 'daniel@q.network', label: 'me', color: '#10b981' },
+    { shorthand: 'quartz', email: 'quartz@example.internal', label: 'Quartz', color: '#6366f1' },
+    { shorthand: 'macmini', email: 'macmini@example.internal', label: 'Mac Mini', color: '#0ea5e9' },
+    { shorthand: 'me', email: 'user@example.internal', label: 'me', color: '#10b981' },
   ],
 };
 
 describe('Shorthand contact resolution', () => {
   it('expands quartz, macmini, bare usernames, and full addresses', () => {
-    expect(expandRecipientToken('quartz', TEST_CONFIG)?.email).toBe('quartz@q.network');
-    expect(expandRecipientToken('macmini', TEST_CONFIG)?.email).toBe('macmini@q.network');
-    expect(expandRecipientToken('worker1', TEST_CONFIG)?.email).toBe('worker1@q.network');
+    expect(expandRecipientToken('quartz', TEST_CONFIG)?.email).toBe('quartz@example.internal');
+    expect(expandRecipientToken('macmini', TEST_CONFIG)?.email).toBe('macmini@example.internal');
+    expect(expandRecipientToken('worker1', TEST_CONFIG)?.email).toBe('worker1@example.internal');
     expect(expandRecipientToken('Alice <alice@example.com>', TEST_CONFIG)).toEqual({
       name: 'Alice',
       email: 'alice@example.com',
     });
-    expect(parseRecipientList('quartz, macmini, quartz@q.network', TEST_CONFIG)).toHaveLength(2);
+    expect(parseRecipientList('quartz, macmini, quartz@example.internal', TEST_CONFIG)).toHaveLength(2);
   });
 
-  it('displays shorthand labels for q.network contacts and self', () => {
-    expect(resolveDisplayContact({ email: 'quartz@q.network' }, TEST_CONFIG).shorthand).toBe('quartz');
-    expect(resolveDisplayContact({ email: 'daniel@q.network' }, TEST_CONFIG).shorthand).toBe('me');
-    expect(resolveDisplayContact({ email: 'bot@q.network' }, TEST_CONFIG).shorthand).toBe('bot');
+  it('displays shorthand labels for example.internal contacts and self', () => {
+    expect(resolveDisplayContact({ email: 'quartz@example.internal' }, TEST_CONFIG).shorthand).toBe('quartz');
+    expect(resolveDisplayContact({ email: 'user@example.internal' }, TEST_CONFIG).shorthand).toBe('me');
+    expect(resolveDisplayContact({ email: 'bot@example.internal' }, TEST_CONFIG).shorthand).toBe('bot');
   });
 });
 
 describe('JMAP threading & RFC 8621 draft->submission flow', () => {
   it('strips angle brackets and caps references at 20 preserving root', () => {
-    expect(stripAngleBrackets('<abc@q.network>')).toBe('abc@q.network');
+    expect(stripAngleBrackets('<abc@example.internal>')).toBe('abc@example.internal');
 
-    const refs = Array.from({ length: 25 }, (_, i) => `<msg-${i}@q.network>`);
+    const refs = Array.from({ length: 25 }, (_, i) => `<msg-${i}@example.internal>`);
     const parent = {
       id: 'e1',
       threadId: 't1',
@@ -55,15 +55,15 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
       receivedAt: '2026-12-25T10:00:00Z',
       preview: '',
       hasAttachment: false,
-      messageId: ['<msg-25@q.network>'],
+      messageId: ['<msg-25@example.internal>'],
       references: refs,
     } satisfies EmailFull;
 
     const headers = buildThreadingHeaders(parent);
-    expect(headers.inReplyTo).toEqual(['msg-25@q.network']);
+    expect(headers.inReplyTo).toEqual(['msg-25@example.internal']);
     expect(headers.references).toHaveLength(20);
-    expect(headers.references?.[0]).toBe('msg-0@q.network');
-    expect(headers.references?.[19]).toBe('msg-25@q.network');
+    expect(headers.references?.[0]).toBe('msg-0@example.internal');
+    expect(headers.references?.[19]).toBe('msg-25@example.internal');
   });
 
   it('computes reply and reply-all recipients accurately', () => {
@@ -75,28 +75,28 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
       receivedAt: '2026-12-25T10:00:00Z',
       preview: '',
       hasAttachment: false,
-      from: [{ email: 'quartz@q.network' }],
-      to: [{ email: 'daniel@q.network' }, { email: 'macmini@q.network' }],
+      from: [{ email: 'quartz@example.internal' }],
+      to: [{ email: 'user@example.internal' }, { email: 'macmini@example.internal' }],
       cc: [{ email: 'other@example.com' }],
     };
 
-    const reply = computeReplyRecipients(email, 'daniel@q.network', 'reply');
-    expect(reply.to.map((a) => a.email)).toEqual(['quartz@q.network']);
+    const reply = computeReplyRecipients(email, 'user@example.internal', 'reply');
+    expect(reply.to.map((a) => a.email)).toEqual(['quartz@example.internal']);
 
-    const replyAll = computeReplyRecipients(email, 'daniel@q.network', 'reply-all');
-    expect(replyAll.to.map((a) => a.email)).toEqual(['quartz@q.network', 'macmini@q.network']);
+    const replyAll = computeReplyRecipients(email, 'user@example.internal', 'reply-all');
+    expect(replyAll.to.map((a) => a.email)).toEqual(['quartz@example.internal', 'macmini@example.internal']);
     expect(replyAll.cc.map((a) => a.email)).toEqual(['other@example.com']);
   });
 
   it('creates draft in drafts mailbox and moves to sent via onSuccessUpdateEmail', () => {
     const calls = buildDraftAndSubmissionCalls(
       'acc1',
-      { email: 'daniel@q.network' },
+      { email: 'user@example.internal' },
       'id-1',
       'mb-drafts',
       'mb-sent',
       {
-        to: [{ email: 'quartz@q.network' }],
+        to: [{ email: 'quartz@example.internal' }],
         subject: 'Hello',
         markdownBody: '**Bold** text',
       },
@@ -126,7 +126,7 @@ describe('Thread summary Trash/Junk exclusion', () => {
       mailboxIds: { 'mb-inbox': true },
       keywords: { $seen: true },
       receivedAt: '2026-12-25T10:00:00Z',
-      from: [{ email: 'quartz@q.network' }],
+      from: [{ email: 'quartz@example.internal' }],
       subject: 'Test',
       preview: 'Hello world',
       hasAttachment: false,
@@ -138,7 +138,7 @@ describe('Thread summary Trash/Junk exclusion', () => {
         {
           id: 'e1',
           threadId: 't1',
-          from: [{ email: 'quartz@q.network' }],
+          from: [{ email: 'quartz@example.internal' }],
           keywords: { $seen: true },
           mailboxIds: { 'mb-inbox': true },
           hasAttachment: false,
@@ -161,7 +161,7 @@ describe('Thread summary Trash/Junk exclusion', () => {
     expect(summary.visibleEmailCount).toBe(1);
     expect(summary.isUnread).toBe(false);
     expect(summary.hasAttachment).toBe(false);
-    expect(summary.participants.map((p) => p.email)).toEqual(['quartz@q.network']);
+    expect(summary.participants.map((p) => p.email)).toEqual(['quartz@example.internal']);
   });
 });
 

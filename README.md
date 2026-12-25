@@ -14,10 +14,13 @@ A fast, modern, Gmail-style webmail client for **Stalwart (RFC 8620 / RFC 8621 J
 
 ```bash
 npm install
-QUARTZ_MAIL_USERNAME=daniel@q.network \
-QUARTZ_MAIL_PASSWORD_FILE=~/.quartz/channels/daniel-jmap.password \
+QUARTZ_MAIL_USERNAME=you@your-mail-domain \
+QUARTZ_MAIL_PASSWORD_FILE=~/.quartz/channels/jmap.password \
+QUARTZ_MAIL_ALLOWED_TAILNET_USERS=you@your-tailnet.example \
 npm run dev
 ```
+
+The password file must be mode `0600` (the server refuses group/world-readable files). `QUARTZ_MAIL_ALLOWED_TAILNET_USERS` pins the BFF to specific Tailscale identities (the `Tailscale-User-Login` header injected by Tailscale Serve); leave it unset only if every device/user on your tailnet should be able to act as the configured mailbox.
 
 ## Build & Test
 

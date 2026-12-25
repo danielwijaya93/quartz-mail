@@ -3,7 +3,7 @@ import { extname, join, resolve } from 'node:path';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { loadServerConfig, type ServerConfig } from './config.js';
-import { csrfMiddleware } from './auth.js';
+import { csrfMiddleware, tailnetIdentityMiddleware } from './auth.js';
 import { createJmapProxyRoutes } from './jmap-proxy.js';
 
 export interface EmbeddedAsset {
@@ -31,6 +31,23 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
   const basePath = config.basePath; // '' or '/mail'
 
   const subApp = new Hono();
+  // Defense-in-depth response headers for the SPA/API. The attachment
+  // download route sets its own stricter CSP/nosniff and is exempted.
+  subApp.use('*', async (c, next) => {
+    await next();
+    if (c.req.path.includes('/jmap/download/')) return;
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
+        "object-src 'none'; base-uri 'self'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'",
+    );
+  });
+  subApp.use('/api/*', tailnetIdentityMiddleware(config));
   subApp.use('/api/*', csrfMiddleware('/api/jmap/api'));
   subApp.route('/api', createJmapProxyRoutes(config));
 
@@ -67,8 +84,10 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
     }
 
     if (cleanRel) {
-      const candidate = resolve(config.clientDistDir, cleanRel);
-      if (candidate.startsWith(config.clientDistDir) && existsSync(candidate) && statSync(candidate).isFile()) {
+      const rootDir = resolve(config.clientDistDir);
+      const candidate = resolve(rootDir, cleanRel);
+      const withinRoot = candidate === rootDir || candidate.startsWith(rootDir + '/');
+      if (withinRoot && existsSync(candidate) && statSync(candidate).isFile()) {
         const ext = extname(candidate).toLowerCase();
         const isHashedAsset = cleanRel.startsWith('assets/');
         return new Response(readFileSync(candidate), {
@@ -108,6 +127,12 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
 
 export function startServer(embeddedAssets?: EmbeddedAssetMap): void {
   const config = loadServerConfig();
+  if (config.allowedTailnetUsers.length === 0) {
+    console.warn(
+      'WARNING: no --allowed-tailnet-users / QUARTZ_MAIL_ALLOWED_TAILNET_USERS configured: tailnet-auto mode lets ANY device/user on the tailnet read and send as ' +
+        `${config.jmapUsername}. Restrict Tailscale Serve ACLs accordingly, or set allowed tailnet logins.`,
+    );
+  }
   const app = createApp(config, embeddedAssets);
 
   // Native Bun.serve when running as a compiled Bun binary

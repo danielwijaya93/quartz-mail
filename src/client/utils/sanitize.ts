@@ -10,6 +10,9 @@ export interface SanitizedEmailHtml {
 const REMOTE_URL_RE = /^https?:\/\//i;
 const CSS_REMOTE_URL_RE = /url\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi;
 
+const HEIGHT_REPORTER_SCRIPT =
+  '(function(){function report(){var h=Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);parent.postMessage({type:"quartz-mail:height",height:h},"*");}window.addEventListener("load",report);if(window.ResizeObserver){new ResizeObserver(report).observe(document.documentElement);}report();})();';
+
 export function buildCidMap(
   attachments: EmailBodyPart[] | undefined,
   buildDownloadUrl: (blobId: string, name: string, type: string) => string,
@@ -28,7 +31,9 @@ export function buildCidMap(
 }
 
 /**
- * Sanitizes email HTML and produces an isolated iframe srcDoc with strict no-script CSP.
+ * Sanitizes email HTML and produces an isolated iframe srcDoc. The only
+ * script allowed (by SHA-256 hash pin) is our own height reporter; email
+ * markup/scripts remain inert under the opaque-origin sandbox.
  * - Resolves cid: inline images via buildDownloadUrl
  * - Blocks remote http(s): images & CSS url() unless allowRemoteImages is true
  * - Opens links in a new tab with rel="noopener noreferrer"
@@ -95,7 +100,12 @@ export function prepareEmailIframeDoc(
   });
 
   const imgSrcPolicy = options.allowRemoteImages ? "'self' data: blob: https: http:" : "'self' data: blob:";
-  const csp = `script-src 'none'; default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src data:;`;
+  // The iframe sandbox deliberately omits allow-same-origin, so the parent
+  // cannot read contentDocument to auto-resize. Instead this one trusted,
+  // hash-pinned reporter script posts its height to the parent (which
+  // validates event.source). Keep HEIGHT_REPORTER_SCRIPT_SHA256 in sync:
+  // base64(SHA-256(HEIGHT_REPORTER_SCRIPT)).
+  const csp = `script-src 'sha256-+JuEJ+M3N0buPH9lxd2voSMx78wBQ06d9mVvfCk5b7w='; default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src data:;`;
 
   const bg = options.isDarkSurface ? '#16181d' : '#ffffff';
   const fg = options.isDarkSurface ? '#e4e4e7' : '#1f2937';
@@ -152,7 +162,7 @@ export function prepareEmailIframeDoc(
   hr { border: 0; border-top: 1px solid ${borderColor}; margin: 16px 0; }${darkOverrideCss}
 </style>
 </head>
-<body>${processed}</body>
+<body>${processed}<script>${HEIGHT_REPORTER_SCRIPT}</script></body>
 </html>`;
 
   return { srcDoc, hasBlockedRemoteImages, usedInlineCids };

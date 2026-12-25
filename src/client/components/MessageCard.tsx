@@ -117,30 +117,24 @@ export function MessageCard({
     });
   }, [email.attachments, preparedHtml?.usedInlineCids]);
 
-  // Auto-resize sandboxed iframe using ResizeObserver on contentDocument.documentElement
+  // Auto-resize the sandboxed (opaque-origin) iframe from its hash-pinned
+  // height-reporter script. Validate the sender window strictly: only
+  // messages actually posted by *this* iframe are accepted.
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe || !expanded || !preparedHtml) return;
 
-    let ro: ResizeObserver | null = null;
-    const attachObserver = () => {
-      const doc = iframe.contentDocument;
-      if (!doc?.documentElement) return;
-      const update = () => {
-        const bodyH = doc.body ? Math.ceil(doc.body.getBoundingClientRect().height) : 28;
-        setIframeHeight(Math.max(bodyH, 24) + 6);
-      };
-      update();
-      ro = new ResizeObserver(update);
-      ro.observe(doc.documentElement);
-      if (doc.body) ro.observe(doc.body);
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== iframe.contentWindow) return;
+      const data = event.data as { type?: unknown; height?: unknown } | null;
+      if (!data || data.type !== 'quartz-mail:height') return;
+      const h =
+        typeof data.height === 'number' && Number.isFinite(data.height) ? Math.ceil(data.height) : 0;
+      if (h > 0) setIframeHeight(Math.min(Math.max(h, 24), 20000) + 6);
     };
 
-    iframe.addEventListener('load', attachObserver);
-    return () => {
-      iframe.removeEventListener('load', attachObserver);
-      ro?.disconnect();
-    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
   }, [expanded, preparedHtml]);
 
   // --- Collapsed Gmail-style single-line card ---
@@ -289,7 +283,7 @@ export function MessageCard({
             <iframe
               ref={iframeRef}
               title={`Message from ${sender.shorthand}`}
-              sandbox="allow-popups allow-popups-to-escape-sandbox allow-same-origin"
+              sandbox="allow-popups allow-popups-to-escape-sandbox"
               srcDoc={preparedHtml.srcDoc}
               style={{ width: '100%', height: `${iframeHeight}px`, border: 0, display: 'block' }}
             />
