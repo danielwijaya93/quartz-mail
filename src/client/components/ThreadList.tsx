@@ -10,7 +10,7 @@ import {
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { ThreadSummary } from '../../shared/jmap-types.js';
 import { resolveDisplayContact } from '../utils/contacts.js';
-import { formatListTime } from '../utils/format.js';
+import { cleanPreviewSnippet, formatListTime } from '../utils/format.js';
 
 interface ThreadListProps {
   title: string;
@@ -22,6 +22,7 @@ interface ThreadListProps {
   focusedIndex: number;
   onlyUnread: boolean;
   onlyAttachments: boolean;
+  hasArchiveMailbox: boolean;
   onSelectChange: (next: Set<string>) => void;
   onFocusIndex: (idx: number) => void;
   onOpenThread: (threadId: string) => void;
@@ -44,6 +45,7 @@ export function ThreadList({
   focusedIndex,
   onlyUnread,
   onlyAttachments,
+  hasArchiveMailbox,
   onSelectChange,
   onFocusIndex,
   onOpenThread,
@@ -87,14 +89,16 @@ export function ThreadList({
 
         {selectedList.length > 0 ? (
           <div className="flex items-center gap-1 ml-2">
-            <button
-              type="button"
-              onClick={() => onArchive(selectedList)}
-              title="Archive (e)"
-              className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-            >
-              <Archive className="w-4 h-4" />
-            </button>
+            {hasArchiveMailbox && (
+              <button
+                type="button"
+                onClick={() => onArchive(selectedList)}
+                title="Archive (e)"
+                className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                <Archive className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onTrash(selectedList)}
@@ -246,7 +250,7 @@ export function ThreadList({
                   </span>
                   {thread.preview && (
                     <span className="truncate text-[var(--fg-muted)] font-normal">
-                      — {thread.preview}
+                      — {cleanPreviewSnippet(thread.preview)}
                     </span>
                   )}
                 </div>
@@ -266,17 +270,19 @@ export function ThreadList({
                   </span>
 
                   <div className="hidden group-hover:flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onArchive([thread.threadId]);
-                      }}
-                      title="Archive (e)"
-                      className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-                    >
-                      <Archive className="w-3.5 h-3.5" />
-                    </button>
+                    {hasArchiveMailbox && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onArchive([thread.threadId]);
+                        }}
+                        title="Archive (e)"
+                        className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+                      >
+                        <Archive className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {

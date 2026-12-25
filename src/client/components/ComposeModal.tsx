@@ -32,15 +32,14 @@ export function ComposeModal({ open, initialTo, config, client, onSend, onClose 
           <X className="w-4 h-4" />
         </button>
       </div>
-      <div className="p-2">
-        <ComposerForm
-          config={config}
-          client={client}
-          initialTo={initialTo}
-          onSend={onSend}
-          onCancel={onClose}
-        />
-      </div>
+      <ComposerForm
+        config={config}
+        client={client}
+        initialTo={initialTo}
+        borderless
+        onSend={onSend}
+        onCancel={onClose}
+      />
     </div>
   );
 }

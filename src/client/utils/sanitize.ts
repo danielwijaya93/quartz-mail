@@ -97,11 +97,22 @@ export function prepareEmailIframeDoc(
   const imgSrcPolicy = options.allowRemoteImages ? "'self' data: blob: https: http:" : "'self' data: blob:";
   const csp = `script-src 'none'; default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src data:;`;
 
-  const bg = options.isDarkSurface ? '#18181b' : '#ffffff';
+  const bg = options.isDarkSurface ? '#16181d' : '#ffffff';
   const fg = options.isDarkSurface ? '#e4e4e7' : '#1f2937';
   const linkColor = options.isDarkSurface ? '#60a5fa' : '#2563eb';
-  const borderColor = options.isDarkSurface ? '#3f3f46' : '#e5e7eb';
-  const codeBg = options.isDarkSurface ? '#27272a' : '#f3f4f6';
+  const borderColor = options.isDarkSurface ? '#2e323d' : '#e5e7eb';
+  const codeBg = options.isDarkSurface ? '#232732' : '#f3f4f6';
+  const darkOverrideCss = options.isDarkSurface
+    ? `
+  body, div, p, li, span, td, th, h1, h2, h3, h4, h5, h6 {
+    background-color: transparent !important;
+    color: inherit !important;
+  }
+  code, pre {
+    background-color: ${codeBg} !important;
+    color: #f1f5f9 !important;
+  }`
+    : '';
 
   const srcDoc = `<!doctype html>
 <html>
@@ -120,7 +131,7 @@ export function prepareEmailIframeDoc(
     word-wrap: break-word;
     overflow-wrap: anywhere;
   }
-  a { color: ${linkColor}; }
+  a { color: ${linkColor} !important; }
   img { max-width: 100%; height: auto; }
   pre, code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -129,7 +140,7 @@ export function prepareEmailIframeDoc(
   }
   code { padding: 0.15em 0.35em; font-size: 0.9em; }
   pre { padding: 12px; overflow-x: auto; }
-  pre code { padding: 0; background: transparent; }
+  pre code { padding: 0; background: transparent !important; }
   blockquote {
     margin: 0.75em 0;
     padding: 0.25em 1em;
@@ -138,7 +149,7 @@ export function prepareEmailIframeDoc(
   }
   table { border-collapse: collapse; max-width: 100%; }
   th, td { border: 1px solid ${borderColor}; padding: 6px 10px; text-align: left; }
-  hr { border: 0; border-top: 1px solid ${borderColor}; margin: 16px 0; }
+  hr { border: 0; border-top: 1px solid ${borderColor}; margin: 16px 0; }${darkOverrideCss}
 </style>
 </head>
 <body>${processed}</body>

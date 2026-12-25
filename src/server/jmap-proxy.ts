@@ -326,7 +326,12 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       }
 
       const reader = res.body.getReader();
+      const encoder = new TextEncoder();
       const stream = new ReadableStream({
+        start(controller) {
+          // Flush an immediate SSE comment so EventSource.onopen fires right away instead of waiting for ping=30
+          controller.enqueue(encoder.encode(': connected\n\n'));
+        },
         async pull(controller) {
           try {
             const { done, value } = await reader.read();

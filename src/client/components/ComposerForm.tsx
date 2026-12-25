@@ -21,6 +21,7 @@ interface ComposerFormProps {
   replyToEmail?: EmailFull;
   hideSubject?: boolean;
   autoFocusBody?: boolean;
+  borderless?: boolean;
   onSend: (payload: ComposePayload) => Promise<void>;
   onCancel: () => void;
 }
@@ -35,6 +36,7 @@ export function ComposerForm({
   replyToEmail,
   hideSubject = false,
   autoFocusBody = false,
+  borderless = false,
   onSend,
   onCancel,
 }: ComposerFormProps) {
@@ -152,8 +154,14 @@ export function ComposerForm({
           handleUploadFiles(e.dataTransfer.files);
         }
       }}
-      className={`flex flex-col rounded-xl border bg-[var(--surface)] transition-colors ${
-        dragOver ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/30' : 'border-[var(--border)]'
+      className={`flex flex-col bg-[var(--surface)] transition-colors ${
+        borderless
+          ? dragOver
+            ? 'ring-2 ring-inset ring-[var(--accent)]/40'
+            : ''
+          : `rounded-xl border ${
+              dragOver ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/30' : 'border-[var(--border)]'
+            }`
       }`}
     >
       {/* Recipients */}
@@ -178,21 +186,33 @@ export function ComposerForm({
           )}
         </div>
 
-        {/* Quick shorthand chips */}
-        {quickAliases.length > 0 && (
-          <div className="flex items-center gap-1.5 pl-12">
-            {quickAliases.map((a) => (
-              <button
-                key={a.email}
-                type="button"
-                onClick={() => addShorthandRecipient(a.shorthand)}
-                className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--surface-hover)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] text-[var(--fg-muted)] transition-colors cursor-pointer"
-              >
-                +{a.shorthand}
-              </button>
-            ))}
-          </div>
-        )}
+        {/* Quick shorthand chips (only show aliases not already in To) */}
+        {(() => {
+          const currentTokens = new Set(
+            toInput
+              .split(/[,;\n]+/)
+              .map((s) => s.trim().toLowerCase())
+              .filter(Boolean),
+          );
+          const available = quickAliases.filter(
+            (a) => !currentTokens.has(a.shorthand.toLowerCase()) && !currentTokens.has(a.email.toLowerCase()),
+          );
+          if (available.length === 0) return null;
+          return (
+            <div className="flex items-center gap-1.5 pl-12">
+              {available.map((a) => (
+                <button
+                  key={a.email}
+                  type="button"
+                  onClick={() => addShorthandRecipient(a.shorthand)}
+                  className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--surface-hover)] hover:bg-[var(--accent-bg)] hover:text-[var(--accent)] text-[var(--fg-muted)] transition-colors cursor-pointer"
+                >
+                  +{a.shorthand}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
 
         {showCc && (
           <div className="flex items-center gap-2 text-sm pt-1 border-t border-[var(--border)]/60">
@@ -261,7 +281,7 @@ export function ComposerForm({
           />
         ) : (
           <div
-            className="min-h-[120px] max-h-[300px] overflow-y-auto rounded-lg bg-white text-slate-900 p-3 border border-[var(--border)] text-sm"
+            className="min-h-[120px] max-h-[300px] overflow-y-auto rounded-lg bg-[var(--bg)] text-[var(--fg)] p-3 border border-[var(--border)] text-sm"
             dangerouslySetInnerHTML={{
               __html: body.trim() ? renderMarkdownToEmailHtml(body) : '<p style="color:#94a3b8">Nothing to preview</p>',
             }}

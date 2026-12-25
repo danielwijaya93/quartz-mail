@@ -9,6 +9,7 @@ import {
 } from '../src/client/jmap/compose.js';
 import { buildThreadSummary, type LightweightMember } from '../src/client/jmap/queries.js';
 import { expandRecipientToken, parseRecipientList, resolveDisplayContact } from '../src/client/utils/contacts.js';
+import { cleanPreviewSnippet } from '../src/client/utils/format.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../src/client/utils/quotes.js';
 
 const TEST_CONFIG: ClientConfig = {
@@ -180,5 +181,11 @@ describe('Conservative quoted-text splitting', () => {
     const split = splitPlainTextQuotes(plain);
     expect(split.main).toBe('Thanks!');
     expect(split.quoted).toContain('Previous message');
+  });
+
+  it('strips raw markdown punctuation from preview snippets', () => {
+    expect(cleanPreviewSnippet('## Done — **Bottom line:** renamed `~/quartz` |---|---| ok')).toBe(
+      'Done — Bottom line: renamed ~/quartz ok',
+    );
   });
 });

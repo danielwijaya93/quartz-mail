@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -31,6 +31,7 @@ interface ThreadViewProps {
   loadingBodyIds: Set<string>;
   hasPrev: boolean;
   hasNext: boolean;
+  hasArchiveMailbox: boolean;
   replyTrigger: number;
   onBack: () => void;
   onPrev: () => void;
@@ -59,6 +60,7 @@ export function ThreadView({
   loadingBodyIds,
   hasPrev,
   hasNext,
+  hasArchiveMailbox,
   replyTrigger,
   onBack,
   onPrev,
@@ -74,11 +76,21 @@ export function ThreadView({
   onPreviewAttachment,
 }: ThreadViewProps) {
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
+  const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
+  const latestRef = useRef<HTMLDivElement | null>(null);
 
-  // Reset inline reply when switching threads
+  // Reset inline reply & middle collapse when switching threads
   useEffect(() => {
     setReplyState(null);
+    setShowMiddleCollapsed(false);
   }, [threadId]);
+
+  // Auto-scroll to latest expanded message when conversation loads
+  useEffect(() => {
+    if (!loading && emails.length > 2) {
+      latestRef.current?.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+    }
+  }, [loading, threadId, emails.length]);
 
   // Open inline reply when 'r' shortcut is pressed
   useEffect(() => {
@@ -124,14 +136,16 @@ export function ThreadView({
 
         <div className="h-4 w-px bg-[var(--border)] mx-1" />
 
-        <button
-          type="button"
-          onClick={onArchive}
-          title="Archive (e)"
-          className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-        >
-          <Archive className="w-4 h-4" />
-        </button>
+        {hasArchiveMailbox && (
+          <button
+            type="button"
+            onClick={onArchive}
+            title="Archive (e)"
+            className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+          >
+            <Archive className="w-4 h-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onTrash}
@@ -200,23 +214,59 @@ export function ThreadView({
               ))}
             </div>
 
-            {/* Stacked Messages */}
+            {/* Stacked Messages with Gmail-style middle collapse for long threads */}
             <div>
-              {emails.map((email) => (
-                <MessageCard
-                  key={email.id}
-                  email={email}
-                  config={config}
-                  client={client}
-                  expanded={expandedIds.has(email.id)}
-                  loadingBody={loadingBodyIds.has(email.id)}
-                  onToggleExpand={() => onToggleExpand(email.id)}
-                  onToggleStar={() => onToggleStarMessage(email.id)}
-                  onReply={(target) => setReplyState({ mode: 'reply', target })}
-                  onLoadFullBody={() => onLoadFullBody(email.id)}
-                  onPreviewAttachment={onPreviewAttachment}
-                />
-              ))}
+              {(() => {
+                // If >= 6 messages and middle messages are all collapsed, fold middle behind a Gmail-style pill
+                const canFoldMiddle =
+                  !showMiddleCollapsed &&
+                  emails.length >= 6 &&
+                  emails.slice(1, -2).every((e) => !expandedIds.has(e.id));
+
+                const renderCard = (email: EmailFull, isLatest: boolean) => (
+                  <div key={email.id} ref={isLatest ? latestRef : undefined}>
+                    <MessageCard
+                      email={email}
+                      config={config}
+                      client={client}
+                      expanded={expandedIds.has(email.id)}
+                      loadingBody={loadingBodyIds.has(email.id)}
+                      onToggleExpand={() => onToggleExpand(email.id)}
+                      onToggleStar={() => onToggleStarMessage(email.id)}
+                      onReply={(target) => setReplyState({ mode: 'reply', target })}
+                      onLoadFullBody={() => onLoadFullBody(email.id)}
+                      onPreviewAttachment={onPreviewAttachment}
+                    />
+                  </div>
+                );
+
+                if (!canFoldMiddle) {
+                  return emails.map((email, idx) => renderCard(email, idx === emails.length - 1));
+                }
+
+                const first = emails[0]!;
+                const middleCount = emails.length - 3;
+                const tail = emails.slice(-2);
+
+                return (
+                  <>
+                    {renderCard(first, false)}
+                    <button
+                      type="button"
+                      onClick={() => setShowMiddleCollapsed(true)}
+                      className="w-full flex items-center gap-3 px-5 py-2 border-b border-[var(--border)] bg-[var(--bg)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] transition-colors cursor-pointer"
+                    >
+                      <span className="w-8 h-6 rounded-full border border-[var(--border)] bg-[var(--surface)] flex items-center justify-center font-semibold tabular-nums">
+                        {middleCount}
+                      </span>
+                      <span>
+                        {middleCount} older {middleCount === 1 ? 'message' : 'messages'} — click to show
+                      </span>
+                    </button>
+                    {tail.map((email, idx) => renderCard(email, idx === tail.length - 1))}
+                  </>
+                );
+              })()}
             </div>
 
             {/* Bottom Gmail-style Reply / Reply All / Forward actions or Inline Composer */}
