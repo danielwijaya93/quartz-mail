@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Eye, Image as ImageIcon, Paperclip, Reply, Star, Sun } from 'lucide-react';
+import { ChevronUp, Download, Eye, Image as ImageIcon, Paperclip, Reply, Star, Sun } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailBodyPart, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
@@ -187,11 +187,14 @@ export function MessageCard({
 
   return (
     <article className="border-b border-[var(--border)] bg-[var(--surface)] px-5 py-4">
-      {/* Message Header (clicking header collapses older messages) */}
-      <div className="flex items-start gap-3">
+      {/* Message Header — click anywhere on header to collapse */}
+      <div
+        onClick={onToggleExpand}
+        title="Click to collapse message"
+        className="flex items-start gap-3 -mx-2 px-2 py-1 rounded-lg hover:bg-[var(--surface-hover)]/50 cursor-pointer transition-colors"
+      >
         <div
-          onClick={onToggleExpand}
-          className="w-9 h-9 rounded-full text-white text-sm font-semibold flex items-center justify-center shrink-0 cursor-pointer"
+          className="w-9 h-9 rounded-full text-white text-sm font-semibold flex items-center justify-center shrink-0"
           style={{ backgroundColor: sender.color }}
         >
           {sender.initial}
@@ -199,13 +202,22 @@ export function MessageCard({
 
         <div className="flex-1 min-w-0">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-baseline gap-2 min-w-0 cursor-pointer" onClick={onToggleExpand}>
+            <div className="flex items-baseline gap-2 min-w-0">
               <span className="text-sm font-semibold text-[var(--fg)]">{sender.shorthand}</span>
               <span className="text-xs text-[var(--fg-muted)] truncate">&lt;{sender.email}&gt;</span>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0 text-xs text-[var(--fg-muted)]">
-              <span title={formatFullDateTime(email.receivedAt)}>{formatFullDateTime(email.receivedAt)}</span>
+            <div
+              className="flex items-center gap-1 shrink-0 text-xs text-[var(--fg-muted)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <span
+                className="mr-1 cursor-pointer"
+                onClick={onToggleExpand}
+                title={formatFullDateTime(email.receivedAt)}
+              >
+                {formatFullDateTime(email.receivedAt)}
+              </span>
               {isDarkTheme && preparedHtml && (
                 <button
                   type="button"
@@ -231,6 +243,15 @@ export function MessageCard({
                 className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
               >
                 <Reply className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleExpand}
+                title="Collapse message"
+                aria-label="Collapse message"
+                className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                <ChevronUp className="w-4 h-4" />
               </button>
             </div>
           </div>
