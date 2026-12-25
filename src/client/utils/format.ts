@@ -47,3 +47,17 @@ export function isPreviewableMime(mime: string): boolean {
     base === 'text/plain'
   );
 }
+
+/**
+ * Strips raw Markdown punctuation from JMAP plain-text previews so inbox snippets read cleanly.
+ */
+export function cleanPreviewSnippet(raw: string): string {
+  return raw
+    .replace(/\|[-:\s|]+\|/g, ' ')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/__(.+?)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

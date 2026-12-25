@@ -154,6 +154,8 @@ export function App() {
           : 'Mail';
 
   const activeIdx = app.activeThreadId ? app.threads.findIndex((t) => t.threadId === app.activeThreadId) : -1;
+  const hasArchiveMailbox = app.mailboxes.some((m) => m.role === 'archive');
+  const defaultComposeTo = nav?.kind === 'contact' ? nav.shorthand : undefined;
 
   return (
     <div className="h-full flex flex-col bg-[var(--bg)] text-[var(--fg)]">
@@ -219,7 +221,7 @@ export function App() {
           collapsed={sidebarCollapsed}
           onNavigate={app.navigateTo}
           onCompose={(to) => {
-            setComposeInitialTo(to);
+            setComposeInitialTo(to ?? defaultComposeTo);
             setComposeOpen(true);
           }}
         />
@@ -237,6 +239,7 @@ export function App() {
               loadingBodyIds={app.loadingBodyIds}
               hasPrev={activeIdx > 0}
               hasNext={activeIdx >= 0 && activeIdx < app.threads.length - 1}
+              hasArchiveMailbox={hasArchiveMailbox}
               replyTrigger={replyTrigger}
               onBack={() => app.setActiveThreadId(null)}
               onPrev={() => {
@@ -272,6 +275,7 @@ export function App() {
               focusedIndex={app.focusedIndex}
               onlyUnread={app.onlyUnread}
               onlyAttachments={app.onlyAttachments}
+              hasArchiveMailbox={hasArchiveMailbox}
               onSelectChange={app.setSelectedThreadIds}
               onFocusIndex={app.setFocusedIndex}
               onOpenThread={app.openThread}

@@ -1,12 +1,41 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Eye, Image as ImageIcon, Paperclip, Reply, Star } from 'lucide-react';
+import { Download, Eye, Image as ImageIcon, Paperclip, Reply, Star, Sun } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailBodyPart, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
 import { resolveDisplayContact } from '../utils/contacts.js';
-import { formatFileSize, formatFullDateTime, formatListTime, isPreviewableMime } from '../utils/format.js';
+import {
+  cleanPreviewSnippet,
+  formatFileSize,
+  formatFullDateTime,
+  formatListTime,
+  isPreviewableMime,
+} from '../utils/format.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../utils/quotes.js';
 import { buildCidMap, prepareEmailIframeDoc } from '../utils/sanitize.js';
+
+function useIsDarkTheme(): boolean {
+  const compute = () => {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content;
+    if (meta === 'dark') return true;
+    if (meta === 'light') return false;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  };
+  const [dark, setDark] = useState(compute);
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => setDark(compute());
+    mq.addEventListener('change', sync);
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    const obs = meta ? new MutationObserver(sync) : null;
+    if (meta && obs) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    return () => {
+      mq.removeEventListener('change', sync);
+      obs?.disconnect();
+    };
+  }, []);
+  return dark;
+}
 
 interface MessageCardProps {
   email: EmailFull;
@@ -35,8 +64,11 @@ export function MessageCard({
 }: MessageCardProps) {
   const [showQuotes, setShowQuotes] = useState(false);
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const [forceLightCard, setForceLightCard] = useState(false);
   const [iframeHeight, setIframeHeight] = useState(140);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const isDarkTheme = useIsDarkTheme();
+  const renderDark = isDarkTheme && !forceLightCard;
 
   const sender = resolveDisplayContact(email.from?.[0], config);
   const isStarred = Boolean(email.keywords['$flagged']);
@@ -63,9 +95,9 @@ export function MessageCard({
     return prepareEmailIframeDoc(combinedHtml, {
       allowRemoteImages,
       cidMap,
-      isDarkSurface: false, // Clean light email card surface avoids dark-on-dark HTML email bugs
+      isDarkSurface: renderDark,
     });
-  }, [allowRemoteImages, cidMap, htmlSplit, showQuotes]);
+  }, [allowRemoteImages, cidMap, htmlSplit, renderDark, showQuotes]);
 
   const plainSplit = useMemo(() => {
     if (preparedHtml || !textValue?.value) return null;
@@ -127,7 +159,7 @@ export function MessageCard({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-[var(--fg)] shrink-0">{sender.shorthand}</span>
-            <span className="text-sm text-[var(--fg-muted)] truncate flex-1">{email.preview}</span>
+            <span className="text-sm text-[var(--fg-muted)] truncate flex-1">{cleanPreviewSnippet(email.preview)}</span>
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0 text-xs text-[var(--fg-muted)]">
@@ -174,6 +206,16 @@ export function MessageCard({
 
             <div className="flex items-center gap-1.5 shrink-0 text-xs text-[var(--fg-muted)]">
               <span title={formatFullDateTime(email.receivedAt)}>{formatFullDateTime(email.receivedAt)}</span>
+              {isDarkTheme && preparedHtml && (
+                <button
+                  type="button"
+                  onClick={() => setForceLightCard((v) => !v)}
+                  title={forceLightCard ? 'Match dark theme' : 'View original light background'}
+                  className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onToggleStar}
@@ -222,7 +264,7 @@ export function MessageCard({
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
-          <div className="rounded-lg bg-white p-3 border border-[var(--border)]/60">
+          <div className={renderDark ? 'py-1' : 'rounded-lg bg-white p-3 border border-[var(--border)]/60'}>
             <iframe
               ref={iframeRef}
               title={`Message from ${sender.shorthand}`}
@@ -235,7 +277,7 @@ export function MessageCard({
                 type="button"
                 onClick={() => setShowQuotes((q) => !q)}
                 title={showQuotes ? 'Hide trimmed content' : 'Show trimmed content'}
-                className="mt-2 px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold tracking-widest cursor-pointer"
+                className="mt-2 px-2 py-0.5 rounded bg-[var(--surface-hover)] hover:bg-[var(--border)] text-[var(--fg-muted)] text-xs font-bold tracking-widest cursor-pointer"
               >
                 •••
               </button>
