@@ -74,18 +74,18 @@ export function ComposeModal({
     </div>
   );
 
-  if (expanded) {
-    return (
-      <div
-        onClick={(e) => {
-          if (e.target === e.currentTarget) setExpanded(false);
-        }}
-        className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4"
-      >
-        {panel}
-      </div>
-    );
-  }
-
-  return panel;
+  return (
+    <div
+      onClick={(e) => {
+        if (expanded && e.target === e.currentTarget) setExpanded(false);
+      }}
+      className={
+        expanded
+          ? 'fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4'
+          : 'contents'
+      }
+    >
+      {panel}
+    </div>
+  );
 }
