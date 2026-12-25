@@ -3,12 +3,50 @@ import type { ServerConfig } from './config.js';
 
 /**
  * Single auth seam for upstream JMAP calls.
- * Phase 1: tailnet-auto (Basic Auth from 0600 password file).
- * Phase 3: can branch to encrypted HttpOnly session cookie here without changing proxy routes.
+ * The BFF acts on upstream JMAP as the single configured mailbox account.
+ * Who may use the BFF at all is gated separately by
+ * `tailnetIdentityMiddleware` (Tailscale Serve identity header) when
+ * `config.allowedTailnetUsers` is non-empty.
  */
 export function getUpstreamAuthHeader(_c: Context, config: ServerConfig): string {
   const encoded = Buffer.from(`${config.jmapUsername}:${config.jmapPassword}`, 'utf8').toString('base64');
   return `Basic ${encoded}`;
+}
+
+export function getTailnetUserLogin(req: Request, config: ServerConfig): string | null {
+  const raw = req.headers.get(config.tailnetUserHeader);
+  const login = raw?.trim().toLowerCase();
+  return login ? login : null;
+}
+
+export function isAllowedTailnetUser(req: Request, config: ServerConfig): boolean {
+  const allowed = config.allowedTailnetUsers ?? [];
+  if (allowed.length === 0) return true;
+  const login = getTailnetUserLogin(req, config);
+  return login !== null && allowed.includes(login);
+}
+
+/**
+ * Identity gate for BFF routes. Tailscale Serve injects
+ * `Tailscale-User-Login` (the authenticated tailnet identity) and strips
+ * any client-supplied copy, and the server binds 127.0.0.1 behind Serve,
+ * so the header is trustworthy on that path. When no allowed users are
+ * configured this is a no-op (legacy tailnet-auto: any tailnet device can
+ * act as the configured mailbox) and startup warns about it.
+ */
+export function tailnetIdentityMiddleware(config: ServerConfig): MiddlewareHandler {
+  return async (c, next) => {
+    if (!isAllowedTailnetUser(c.req.raw, config)) {
+      return c.json(
+        {
+          error:
+            'Forbidden: missing or unauthorized Tailscale identity. Set --allowed-tailnet-users / QUARTZ_MAIL_ALLOWED_TAILNET_USERS to your tailnet login, and reach this service through Tailscale Serve.',
+        },
+        403,
+      );
+    }
+    await next();
+  };
 }
 
 export function isSameOriginRequest(req: Request): boolean {
