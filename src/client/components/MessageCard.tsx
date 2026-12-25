@@ -65,7 +65,7 @@ export function MessageCard({
   const [showQuotes, setShowQuotes] = useState(false);
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
   const [forceLightCard, setForceLightCard] = useState(false);
-  const [iframeHeight, setIframeHeight] = useState(140);
+  const [iframeHeight, setIframeHeight] = useState(28);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const isDarkTheme = useIsDarkTheme();
   const renderDark = isDarkTheme && !forceLightCard;
@@ -127,8 +127,8 @@ export function MessageCard({
       const doc = iframe.contentDocument;
       if (!doc?.documentElement) return;
       const update = () => {
-        const h = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0, 48);
-        setIframeHeight(h + 8);
+        const bodyH = doc.body ? Math.ceil(doc.body.getBoundingClientRect().height) : 28;
+        setIframeHeight(Math.max(bodyH, 24) + 6);
       };
       update();
       ro = new ResizeObserver(update);
@@ -285,7 +285,7 @@ export function MessageCard({
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
-          <div className={renderDark ? 'py-1' : 'rounded-lg bg-white p-3 border border-[var(--border)]/60'}>
+          <div className={isDarkTheme && forceLightCard ? 'rounded-lg bg-white p-3 border border-[var(--border)]/60' : 'py-0.5'}>
             <iframe
               ref={iframeRef}
               title={`Message from ${sender.shorthand}`}
