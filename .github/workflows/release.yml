@@ -21,7 +21,7 @@ jobs:
           - os: ubuntu-24.04-arm
             artifact: quartz-mail-linux-arm64
             target: bun-linux-arm64
-          - os: macos-14
+          - os: macos-latest
             artifact: quartz-mail-darwin-arm64
             target: bun-darwin-arm64
 
