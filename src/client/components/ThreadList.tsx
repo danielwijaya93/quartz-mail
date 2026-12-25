@@ -192,7 +192,7 @@ export function ThreadList({
                   onFocusIndex(idx);
                   onOpenThread(thread.threadId);
                 }}
-                className={`group flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors ${
+                className={`group flex items-center gap-3 h-10 px-4 cursor-pointer transition-colors ${
                   isSelected
                     ? 'bg-[var(--surface-active)]'
                     : thread.isUnread
@@ -255,8 +255,8 @@ export function ThreadList({
                   )}
                 </div>
 
-                {/* Right meta / hover quick actions */}
-                <div className="shrink-0 flex items-center gap-2">
+                {/* Right meta / hover quick actions (fixed height to prevent row jump on hover) */}
+                <div className="shrink-0 h-7 flex items-center gap-2">
                   {thread.hasAttachment && (
                     <Paperclip className="w-3.5 h-3.5 text-[var(--fg-muted)] group-hover:hidden" />
                   )}
