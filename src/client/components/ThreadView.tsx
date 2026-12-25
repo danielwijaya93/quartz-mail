@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
-import type { EmailBodyPart, EmailFull, Mailbox } from '../../shared/jmap-types.js';
+import type { EmailAddress, EmailBodyPart, EmailFull, Mailbox } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
 import { computeReplyRecipients, type ComposePayload } from '../jmap/compose.js';
 import { resolveDisplayContact } from '../utils/contacts.js';
@@ -27,6 +27,7 @@ interface ThreadViewProps {
   config: ClientConfig;
   client: JmapClient;
   mailboxes: Mailbox[];
+  knownContacts: EmailAddress[];
   expandedIds: Set<string>;
   loadingBodyIds: Set<string>;
   hasPrev: boolean;
@@ -56,6 +57,7 @@ export function ThreadView({
   config,
   client,
   mailboxes,
+  knownContacts,
   expandedIds,
   loadingBodyIds,
   hasPrev,
@@ -280,6 +282,7 @@ export function ThreadView({
                         key={`${replyState.mode}-${replyState.target.id}`}
                         config={config}
                         client={client}
+                        knownContacts={knownContacts}
                         initialTo={init.to}
                         initialCc={init.cc}
                         initialSubject={init.subject}

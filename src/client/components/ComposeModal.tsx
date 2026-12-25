@@ -1,5 +1,7 @@
-import { X } from 'lucide-react';
+import { useState } from 'react';
+import { Maximize2, Minimize2, X } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
+import type { EmailAddress } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
 import type { ComposePayload } from '../jmap/compose.js';
 import { ComposerForm } from './ComposerForm.js';
@@ -9,37 +11,81 @@ interface ComposeModalProps {
   initialTo?: string;
   config: ClientConfig;
   client: JmapClient;
+  knownContacts: EmailAddress[];
   onSend: (payload: ComposePayload) => Promise<void>;
   onClose: () => void;
 }
 
-export function ComposeModal({ open, initialTo, config, client, onSend, onClose }: ComposeModalProps) {
+export function ComposeModal({
+  open,
+  initialTo,
+  config,
+  client,
+  knownContacts,
+  onSend,
+  onClose,
+}: ComposeModalProps) {
+  const [expanded, setExpanded] = useState(false);
+
   if (!open) return null;
 
-  return (
+  const panel = (
     <div
       aria-label="New Message"
-      className="fixed bottom-4 right-4 z-40 w-[min(560px,calc(100vw-2rem))] shadow-2xl rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden"
+      className={`flex flex-col shadow-2xl rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden transition-all ${
+        expanded
+          ? 'w-[min(1040px,92vw)] h-[min(780px,86vh)]'
+          : 'fixed bottom-4 right-4 z-40 w-[min(560px,calc(100vw-2rem))] h-[500px]'
+      }`}
     >
-      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--surface-hover)] border-b border-[var(--border)]">
+      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--surface-hover)] border-b border-[var(--border)] shrink-0">
         <span className="text-sm font-semibold text-[var(--fg)]">New Message</span>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close compose"
-          className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            title={expanded ? 'Exit full size' : 'Full size'}
+            aria-label={expanded ? 'Exit full size' : 'Full size'}
+            className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+          >
+            {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close compose"
+            className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
+
       <ComposerForm
         config={config}
         client={client}
+        knownContacts={knownContacts}
         initialTo={initialTo}
         borderless
+        fillHeight
         onSend={onSend}
         onCancel={onClose}
       />
     </div>
   );
+
+  if (expanded) {
+    return (
+      <div
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setExpanded(false);
+        }}
+        className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4"
+      >
+        {panel}
+      </div>
+    );
+  }
+
+  return panel;
 }

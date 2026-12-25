@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, Menu } from 'lucide-react';
-import type { EmailBodyPart } from '../shared/jmap-types.js';
+import type { EmailAddress, EmailBodyPart } from '../shared/jmap-types.js';
 import { useMailApp } from './state/useMailApp.js';
 import { AttachmentPreview } from './components/AttachmentPreview.js';
 import { ComposeModal } from './components/ComposeModal.js';
@@ -24,6 +24,21 @@ export function App() {
   const [previewAttachment, setPreviewAttachment] = useState<EmailBodyPart | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [replyTrigger, setReplyTrigger] = useState(0);
+
+  const knownContacts = useMemo<EmailAddress[]>(() => {
+    const seen = new Set<string>();
+    const out: EmailAddress[] = [];
+    for (const t of app.threads) {
+      for (const p of t.participants) {
+        const key = p.email.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(p);
+        }
+      }
+    }
+    return out;
+  }, [app.threads]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -235,6 +250,7 @@ export function App() {
               config={app.config}
               client={app.client}
               mailboxes={app.mailboxes}
+              knownContacts={knownContacts}
               expandedIds={app.expandedEmailIds}
               loadingBodyIds={app.loadingBodyIds}
               hasPrev={activeIdx > 0}
@@ -297,6 +313,7 @@ export function App() {
         initialTo={composeInitialTo}
         config={app.config}
         client={app.client}
+        knownContacts={knownContacts}
         onSend={app.handleSendEmail}
         onClose={() => setComposeOpen(false)}
       />
