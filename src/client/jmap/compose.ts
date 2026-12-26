@@ -104,6 +104,75 @@ export function computeReplyRecipients(
   return { to, cc };
 }
 
+export function stripHtmlToText(html: string): string {
+  return html
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function formatAddressForHeader(addr: EmailAddress): string {
+  return addr.name ? `${addr.name} <${addr.email}>` : addr.email;
+}
+
+export function buildForwardContent(email: EmailFull): {
+  subject: string;
+  body: string;
+  attachments: UploadedAttachment[];
+} {
+  const baseSubject = email.subject?.trim() || '';
+  const subject = /^fwd:/i.test(baseSubject) ? baseSubject : `Fwd: ${baseSubject}`;
+
+  const textPartId = email.textBody?.[0]?.partId ?? null;
+  const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
+  const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
+  const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
+
+  const originalBody = textVal?.trim()
+    ? textVal.trim()
+    : htmlVal?.trim()
+      ? stripHtmlToText(htmlVal)
+      : (email.preview || '').trim();
+
+  const fromLine = (email.from ?? []).map(formatAddressForHeader).join(', ') || '(unknown)';
+  const toLine = (email.to ?? []).map(formatAddressForHeader).join(', ');
+  const ccLine = (email.cc ?? []).map(formatAddressForHeader).join(', ');
+  const dateObj = new Date(email.receivedAt);
+  const dateLine = Number.isNaN(dateObj.getTime()) ? email.receivedAt : dateObj.toUTCString();
+
+  const headerLines = [
+    '---------- Forwarded message ----------',
+    `From: ${fromLine}`,
+    `Date: ${dateLine}`,
+    `Subject: ${baseSubject || '(no subject)'}`,
+    ...(toLine ? [`To: ${toLine}`] : []),
+    ...(ccLine ? [`Cc: ${ccLine}`] : []),
+  ];
+
+  const body = `\n\n${headerLines.join('\n')}\n\n${originalBody}`;
+
+  const attachments: UploadedAttachment[] = (email.attachments ?? [])
+    .filter((att): att is typeof att & { blobId: string } => Boolean(att.blobId))
+    .map((att) => ({
+      blobId: att.blobId,
+      name: att.name || 'attachment',
+      type: att.type || 'application/octet-stream',
+      size: att.size,
+    }));
+
+  return { subject, body, attachments };
+}
+
 export function renderMarkdownToEmailHtml(markdown: string): string {
   const html = marked.parse(markdown, { async: false, gfm: true, breaks: true }) as string;
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${html}</div>`;

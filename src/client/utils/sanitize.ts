@@ -10,12 +10,23 @@ export interface SanitizedEmailHtml {
 const REMOTE_URL_RE = /^https?:\/\//i;
 const CSS_REMOTE_URL_RE = /url\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi;
 
-const HEIGHT_REPORTER_SCRIPT =
-  '(function(){function report(){var h=Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);parent.postMessage({type:"quartz-mail:height",height:h},"*");}window.addEventListener("load",report);if(window.ResizeObserver){new ResizeObserver(report).observe(document.documentElement);}report();})();';
+export const HEIGHT_REPORTER_SCRIPT =
+  '(function(){var last=0;function report(){var r=document.getElementById("__qm_root");var h=r?Math.ceil(r.getBoundingClientRect().height):Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0&&h!==last){last=h;parent.postMessage({type:"quartz-mail:height",height:h},"*");}}window.addEventListener("load",report);if(window.ResizeObserver){var el=document.getElementById("__qm_root")||document.documentElement;new ResizeObserver(report).observe(el);}report();})();';
+
+// Keep in sync with base64(SHA-256(HEIGHT_REPORTER_SCRIPT)) — verified in tests/security.test.ts
+export const HEIGHT_REPORTER_SCRIPT_SHA256 = 'Dj2dHVJYCjt10kYDhqRht7BSFw17evQYbHrjkvYMA/0=';
+
+function getDefaultOrigin(): string | undefined {
+  if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    return window.location.origin;
+  }
+  return undefined;
+}
 
 export function buildCidMap(
   attachments: EmailBodyPart[] | undefined,
   buildDownloadUrl: (blobId: string, name: string, type: string) => string,
+  origin: string | undefined = getDefaultOrigin(),
 ): Map<string, string> {
   const map = new Map<string, string>();
   if (!attachments) return map;
@@ -23,7 +34,16 @@ export function buildCidMap(
     if (att.cid && att.blobId) {
       const cleanCid = att.cid.replace(/^<|>$/g, '').trim().toLowerCase();
       if (cleanCid) {
-        map.set(cleanCid, buildDownloadUrl(att.blobId, att.name || 'inline', att.type));
+        const rawUrl = buildDownloadUrl(att.blobId, att.name || 'inline', att.type);
+        let resolvedUrl = rawUrl;
+        if (origin) {
+          try {
+            resolvedUrl = new URL(rawUrl, origin).href;
+          } catch {
+            resolvedUrl = rawUrl;
+          }
+        }
+        map.set(cleanCid, resolvedUrl);
       }
     }
   }
@@ -44,6 +64,7 @@ export function prepareEmailIframeDoc(
     allowRemoteImages: boolean;
     cidMap: Map<string, string>;
     isDarkSurface?: boolean;
+    appOrigin?: string;
   },
 ): SanitizedEmailHtml {
   let hasBlockedRemoteImages = false;
@@ -99,13 +120,27 @@ export function prepareEmailIframeDoc(
     return `<a${cleaned} target="_blank" rel="noopener noreferrer">`;
   });
 
-  const imgSrcPolicy = options.allowRemoteImages ? "'self' data: blob: https: http:" : "'self' data: blob:";
+  let originToken = "'self'";
+  const candidateOrigin = options.appOrigin ?? getDefaultOrigin();
+  if (candidateOrigin) {
+    try {
+      const parsed = new URL(candidateOrigin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        originToken = parsed.origin;
+      }
+    } catch {
+      // Keep 'self' fallback
+    }
+  }
+
+  const imgSrcPolicy = options.allowRemoteImages
+    ? `${originToken} data: blob: https: http:`
+    : `${originToken} data: blob:`;
   // The iframe sandbox deliberately omits allow-same-origin, so the parent
   // cannot read contentDocument to auto-resize. Instead this one trusted,
   // hash-pinned reporter script posts its height to the parent (which
-  // validates event.source). Keep HEIGHT_REPORTER_SCRIPT_SHA256 in sync:
-  // base64(SHA-256(HEIGHT_REPORTER_SCRIPT)).
-  const csp = `script-src 'sha256-+JuEJ+M3N0buPH9lxd2voSMx78wBQ06d9mVvfCk5b7w='; default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src data:;`;
+  // validates event.source).
+  const csp = `script-src 'sha256-${HEIGHT_REPORTER_SCRIPT_SHA256}'; default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src data:;`;
 
   const bg = options.isDarkSurface ? '#16181d' : '#ffffff';
   const fg = options.isDarkSurface ? '#e4e4e7' : '#1f2937';
@@ -141,6 +176,10 @@ export function prepareEmailIframeDoc(
     word-wrap: break-word;
     overflow-wrap: anywhere;
   }
+  #__qm_root {
+    display: flow-root;
+    padding-bottom: 6px;
+  }
   a { color: ${linkColor} !important; }
   img { max-width: 100%; height: auto; }
   pre, code {
@@ -162,7 +201,7 @@ export function prepareEmailIframeDoc(
   hr { border: 0; border-top: 1px solid ${borderColor}; margin: 16px 0; }${darkOverrideCss}
 </style>
 </head>
-<body>${processed}<script>${HEIGHT_REPORTER_SCRIPT}</script></body>
+<body><div id="__qm_root">${processed}</div><script>${HEIGHT_REPORTER_SCRIPT}</script></body>
 </html>`;
 
   return { srcDoc, hasBlockedRemoteImages, usedInlineCids };

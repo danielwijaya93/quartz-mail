@@ -291,6 +291,7 @@ export async function fetchConversation(
   client: JmapClient,
   threadId: string,
   bodyCache: Map<string, EmailFull['bodyValues']>,
+  extraExpandIds?: ReadonlySet<string>,
 ): Promise<{ emails: EmailFull[]; expandedIds: Set<string> }> {
   const res = await client.call([
     ['Thread/get', { accountId: client.accountId, ids: [threadId] }, 't'],
@@ -312,10 +313,10 @@ export async function fetchConversation(
   const byId = new Map(eList.map((e) => [e.id, e]));
   const ordered = order.map((id) => byId.get(id)).filter((e): e is EmailFull => Boolean(e));
 
-  // Expand unread messages + always expand the latest message
+  // Expand unread messages + always expand the latest message + any preserved expanded IDs
   const expandedIds = new Set<string>();
   for (const email of ordered) {
-    if (!email.keywords['$seen']) {
+    if (!email.keywords['$seen'] || extraExpandIds?.has(email.id)) {
       expandedIds.add(email.id);
     }
   }

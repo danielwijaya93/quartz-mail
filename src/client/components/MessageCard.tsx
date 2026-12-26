@@ -130,7 +130,7 @@ export function MessageCard({
       if (!data || data.type !== 'quartz-mail:height') return;
       const h =
         typeof data.height === 'number' && Number.isFinite(data.height) ? Math.ceil(data.height) : 0;
-      if (h > 0) setIframeHeight(Math.min(Math.max(h, 24), 20000) + 6);
+      if (h > 0) setIframeHeight(Math.min(Math.max(h, 24), 20000));
     };
 
     window.addEventListener('message', onMessage);
@@ -283,7 +283,7 @@ export function MessageCard({
             <iframe
               ref={iframeRef}
               title={`Message from ${sender.shorthand}`}
-              sandbox="allow-popups allow-popups-to-escape-sandbox"
+              sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
               srcDoc={preparedHtml.srcDoc}
               style={{ width: '100%', height: `${iframeHeight}px`, border: 0, display: 'block' }}
             />

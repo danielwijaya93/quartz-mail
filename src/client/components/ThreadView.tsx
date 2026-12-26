@@ -15,8 +15,12 @@ import {
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailAddress, EmailBodyPart, EmailFull, Mailbox } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
-import { computeReplyRecipients, type ComposePayload } from '../jmap/compose.js';
-import { resolveDisplayContact } from '../utils/contacts.js';
+import {
+  buildForwardContent,
+  computeReplyRecipients,
+  type ComposePayload,
+  type UploadedAttachment,
+} from '../jmap/compose.js';
 import { ComposerForm } from './ComposerForm.js';
 import { MessageCard } from './MessageCard.js';
 
@@ -80,6 +84,7 @@ export function ThreadView({
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
   const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
   const latestRef = useRef<HTMLDivElement | null>(null);
+  const lastReplyTriggerRef = useRef(replyTrigger);
 
   // Reset inline reply & middle collapse when switching threads
   useEffect(() => {
@@ -94,9 +99,10 @@ export function ThreadView({
     }
   }, [loading, threadId, emails.length]);
 
-  // Open inline reply when 'r' shortcut is pressed
+  // Open inline reply when 'r' shortcut is pressed (only once per replyTrigger increment)
   useEffect(() => {
-    if (replyTrigger > 0 && emails.length > 0) {
+    if (replyTrigger > 0 && replyTrigger !== lastReplyTriggerRef.current && emails.length > 0) {
+      lastReplyTriggerRef.current = replyTrigger;
       setReplyState({ mode: 'reply', target: emails[emails.length - 1]! });
     }
   }, [replyTrigger, emails]);
@@ -110,17 +116,32 @@ export function ThreadView({
     .filter((mb) => emails.some((e) => e.mailboxIds[mb.id]))
     .map((mb) => mb.name);
 
-  const buildReplyInitials = (mode: ReplyMode, target: EmailFull) => {
+  const buildReplyInitials = (
+    mode: ReplyMode,
+    target: EmailFull,
+  ): {
+    to: EmailAddress[];
+    cc: EmailAddress[];
+    subject: string;
+    body: string;
+    attachments: UploadedAttachment[];
+    replyToEmail?: EmailFull;
+  } => {
     const baseSubject = target.subject?.trim() || '';
     if (mode === 'forward') {
-      const fwdSubj = /^fwd:/i.test(baseSubject) ? baseSubject : `Fwd: ${baseSubject}`;
-      return { to: '', cc: '', subject: fwdSubj, body: '', replyToEmail: undefined };
+      const fwd = buildForwardContent(target);
+      return {
+        to: [],
+        cc: [],
+        subject: fwd.subject,
+        body: fwd.body,
+        attachments: fwd.attachments,
+        replyToEmail: undefined,
+      };
     }
     const { to, cc } = computeReplyRecipients(target, config.accountEmail, mode);
-    const toStr = to.map((a) => resolveDisplayContact(a, config).shorthand).join(', ');
-    const ccStr = cc.map((a) => resolveDisplayContact(a, config).shorthand).join(', ');
     const reSubj = /^re:/i.test(baseSubject) ? baseSubject : `Re: ${baseSubject}`;
-    return { to: toStr, cc: ccStr, subject: reSubj, body: '', replyToEmail: target };
+    return { to, cc, subject: reSubj, body: '', attachments: [], replyToEmail: target };
   };
 
   return (
@@ -287,9 +308,10 @@ export function ThreadView({
                         initialCc={init.cc}
                         initialSubject={init.subject}
                         initialBody={init.body}
+                        initialAttachments={init.attachments}
                         replyToEmail={init.replyToEmail}
                         hideSubject={replyState.mode !== 'forward'}
-                        autoFocusBody
+                        autoFocusBody={replyState.mode !== 'forward'}
                         onSend={onSend}
                         onCancel={() => setReplyState(null)}
                       />

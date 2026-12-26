@@ -1,7 +1,13 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  buildCidMap,
+  HEIGHT_REPORTER_SCRIPT,
+  HEIGHT_REPORTER_SCRIPT_SHA256,
+} from '../src/client/utils/sanitize.js';
 import { isAllowedTailnetUser } from '../src/server/auth.js';
 import { loadServerConfig, parseAllowedTailnetUsers, type ServerConfig } from '../src/server/config.js';
 import { createApp } from '../src/server/index.js';
@@ -141,5 +147,24 @@ describe('upload stream limit', () => {
       chunks.push(...value);
     }
     expect(chunks).toEqual([1, 2, 3]);
+  });
+});
+
+describe('HTML email iframe isolation & height reporter', () => {
+  it('matches HEIGHT_REPORTER_SCRIPT_SHA256 exactly', () => {
+    const computed = createHash('sha256').update(HEIGHT_REPORTER_SCRIPT).digest('base64');
+    expect(computed).toBe(HEIGHT_REPORTER_SCRIPT_SHA256);
+    expect(HEIGHT_REPORTER_SCRIPT).toContain('__qm_root');
+  });
+
+  it('resolves cid: inline image URLs to absolute URLs when an app origin is provided', () => {
+    const map = buildCidMap(
+      [{ blobId: 'b1', cid: '<img-1@example.com>', name: 'chart.png', type: 'image/png', size: 123 }],
+      (blobId, name, type) => `/mail/api/jmap/download/acc/${blobId}/${name}?type=${encodeURIComponent(type)}`,
+      'https://mail.tailnet.ts.net',
+    );
+    expect(map.get('img-1@example.com')).toBe(
+      'https://mail.tailnet.ts.net/mail/api/jmap/download/acc/b1/chart.png?type=image%2Fpng',
+    );
   });
 });

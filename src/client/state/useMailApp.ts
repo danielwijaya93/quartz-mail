@@ -79,6 +79,10 @@ export function useMailApp() {
   mailboxesRef.current = mailboxes;
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
+  const conversationRef = useRef(conversation);
+  conversationRef.current = conversation;
+  const expandedEmailIdsRef = useRef(expandedEmailIds);
+  expandedEmailIdsRef.current = expandedEmailIds;
   const onlyUnreadRef = useRef(onlyUnread);
   onlyUnreadRef.current = onlyUnread;
   const onlyAttachmentsRef = useRef(onlyAttachments);
@@ -320,8 +324,49 @@ export function useMailApp() {
             true,
           );
           if (activeThreadIdRef.current) {
-            const { emails } = await fetchConversation(client, activeThreadIdRef.current, bodyCacheRef.current);
-            setConversation(emails);
+            const openThreadId = activeThreadIdRef.current;
+            const prevIds = new Set(conversationRef.current.map((e) => e.id));
+            const prevExpanded = new Set(expandedEmailIdsRef.current);
+            const { emails } = await fetchConversation(
+              client,
+              openThreadId,
+              bodyCacheRef.current,
+              prevExpanded,
+            );
+            // Only apply if user is still viewing the same thread
+            if (activeThreadIdRef.current === openThreadId) {
+              const newlyArrived = emails.filter((e) => !prevIds.has(e.id));
+              const nextExpanded = new Set(prevExpanded);
+              for (const email of newlyArrived) {
+                nextExpanded.add(email.id);
+              }
+
+              // Auto-mark newly arrived unread replies as $seen if tab is visible
+              const unreadNewIds =
+                document.visibilityState === 'visible'
+                  ? newlyArrived.filter((e) => !e.keywords['$seen']).map((e) => e.id)
+                  : [];
+
+              if (unreadNewIds.length > 0) {
+                const patch: Record<string, Record<string, unknown>> = {};
+                for (const id of unreadNewIds) {
+                  patch[id] = { 'keywords/$seen': true };
+                  const cached = memberCacheRef.current.get(id);
+                  if (cached) cached.keywords = { ...cached.keywords, $seen: true };
+                }
+                const unreadSet = new Set(unreadNewIds);
+                setConversation(
+                  emails.map((e) => (unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
+                );
+                setThreads((prev) =>
+                  prev.map((t) => (t.threadId === openThreadId ? { ...t, isUnread: false } : t)),
+                );
+                client.updateEmails(patch).catch(() => {});
+              } else {
+                setConversation(emails);
+              }
+              setExpandedEmailIds(nextExpanded);
+            }
           }
         }
       } catch {

@@ -23,10 +23,11 @@ interface ComposerFormProps {
   config: ClientConfig;
   client: JmapClient;
   knownContacts?: EmailAddress[];
-  initialTo?: string;
-  initialCc?: string;
+  initialTo?: EmailAddress[] | string;
+  initialCc?: EmailAddress[] | string;
   initialSubject?: string;
   initialBody?: string;
+  initialAttachments?: UploadedAttachment[];
   replyToEmail?: EmailFull;
   hideSubject?: boolean;
   autoFocusBody?: boolean;
@@ -36,14 +37,32 @@ interface ComposerFormProps {
   onCancel: () => void;
 }
 
+function normalizeInitialRecipients(
+  input: EmailAddress[] | string | undefined,
+  config: ClientConfig,
+): EmailAddress[] {
+  if (!input) return [];
+  if (typeof input === 'string') return parseRecipientList(input, config);
+  const seen = new Set<string>();
+  const out: EmailAddress[] = [];
+  for (const addr of input) {
+    const email = (addr.email || '').trim().toLowerCase();
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+    out.push({ name: addr.name ?? null, email });
+  }
+  return out;
+}
+
 export function ComposerForm({
   config,
   client,
   knownContacts = [],
-  initialTo = '',
-  initialCc = '',
+  initialTo,
+  initialCc,
   initialSubject = '',
   initialBody = '',
+  initialAttachments,
   replyToEmail,
   hideSubject = false,
   autoFocusBody = false,
@@ -52,20 +71,20 @@ export function ComposerForm({
   onSend,
   onCancel,
 }: ComposerFormProps) {
-  const [toList, setToList] = useState<EmailAddress[]>(() => parseRecipientList(initialTo, config));
-  const [ccList, setCcList] = useState<EmailAddress[]>(() => parseRecipientList(initialCc, config));
+  const [toList, setToList] = useState<EmailAddress[]>(() => normalizeInitialRecipients(initialTo, config));
+  const [ccList, setCcList] = useState<EmailAddress[]>(() => normalizeInitialRecipients(initialCc, config));
   const [toQuery, setToQuery] = useState('');
   const [ccQuery, setCcQuery] = useState('');
-  const [showCc, setShowCc] = useState(() => parseRecipientList(initialCc, config).length > 0);
+  const [showCc, setShowCc] = useState(() => normalizeInitialRecipients(initialCc, config).length > 0);
   const [recipientsFocused, setRecipientsFocused] = useState(
-    () => !autoFocusBody && parseRecipientList(initialTo, config).length === 0,
+    () => !autoFocusBody && normalizeInitialRecipients(initialTo, config).length === 0,
   );
   const [activeField, setActiveField] = useState<'to' | 'cc'>('to');
   const [highlightIdx, setHighlightIdx] = useState(0);
 
   const [subject, setSubject] = useState(initialSubject);
   const [body, setBody] = useState(initialBody);
-  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>(() => initialAttachments ?? []);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);

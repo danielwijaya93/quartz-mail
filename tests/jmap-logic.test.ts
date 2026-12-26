@@ -3,9 +3,11 @@ import type { ClientConfig } from '../src/shared/config-types.js';
 import type { EmailFull, EmailMetadata, Thread } from '../src/shared/jmap-types.js';
 import {
   buildDraftAndSubmissionCalls,
+  buildForwardContent,
   buildThreadingHeaders,
   computeReplyRecipients,
   stripAngleBrackets,
+  stripHtmlToText,
 } from '../src/client/jmap/compose.js';
 import { buildThreadSummary, type LightweightMember } from '../src/client/jmap/queries.js';
 import { expandRecipientToken, parseRecipientList, resolveDisplayContact } from '../src/client/utils/contacts.js';
@@ -86,6 +88,47 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     const replyAll = computeReplyRecipients(email, 'user@example.internal', 'reply-all');
     expect(replyAll.to.map((a) => a.email)).toEqual(['quartz@example.internal', 'macmini@example.internal']);
     expect(replyAll.cc.map((a) => a.email)).toEqual(['other@example.com']);
+  });
+
+  it('builds forwarded subject, headers, stripped body, and carries over existing blobId attachments', () => {
+    const email: EmailFull = {
+      id: 'e-fwd',
+      threadId: 't-fwd',
+      mailboxIds: { 'mb-inbox': true },
+      keywords: { $seen: true },
+      receivedAt: '2026-12-25T10:00:00Z',
+      from: [{ name: 'Alice External', email: 'alice@external.org' }],
+      to: [{ email: 'user@example.internal' }],
+      subject: 'Quarterly Report',
+      preview: 'Fallback preview',
+      hasAttachment: true,
+      htmlBody: [{ partId: 'p-html', type: 'text/html', size: 100 }],
+      bodyValues: {
+        'p-html': {
+          value: '<style>body{color:red}</style><p>Hello <b>team</b>,</p><p>See attached &amp; enjoy!</p>',
+          isEncodingProblem: false,
+          isTruncated: false,
+        },
+      },
+      attachments: [
+        { blobId: 'blob-pdf-1', name: 'report.pdf', type: 'application/pdf', size: 4096 },
+      ],
+    };
+
+    const fwd = buildForwardContent(email);
+    expect(fwd.subject).toBe('Fwd: Quarterly Report');
+    expect(fwd.body).toContain('---------- Forwarded message ----------');
+    expect(fwd.body).toContain('From: Alice External <alice@external.org>');
+    expect(fwd.body).toContain('Subject: Quarterly Report');
+    expect(fwd.body).toContain('To: user@example.internal');
+    expect(fwd.body).toContain('Hello team,');
+    expect(fwd.body).toContain('See attached & enjoy!');
+    expect(fwd.body).not.toContain('color:red');
+    expect(fwd.attachments).toEqual([
+      { blobId: 'blob-pdf-1', name: 'report.pdf', type: 'application/pdf', size: 4096 },
+    ]);
+
+    expect(stripHtmlToText('<div>Line 1<br/>Line 2</div>')).toBe('Line 1\nLine 2');
   });
 
   it('creates draft in drafts mailbox and moves to sent via onSuccessUpdateEmail', () => {

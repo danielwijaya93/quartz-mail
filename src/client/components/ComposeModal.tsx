@@ -8,7 +8,7 @@ import { ComposerForm } from './ComposerForm.js';
 
 interface ComposeModalProps {
   open: boolean;
-  initialTo?: string;
+  initialTo?: EmailAddress[] | string;
   config: ClientConfig;
   client: JmapClient;
   knownContacts: EmailAddress[];
