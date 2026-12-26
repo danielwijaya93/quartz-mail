@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { Paperclip, Send, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import DOMPurify from 'dompurify';
+import { Eye, Paperclip, Pencil, Send, Trash2, X } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailAddress, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
-import type { ComposePayload, UploadedAttachment } from '../jmap/compose.js';
-import { parseRecipientList } from '../utils/contacts.js';
+import { renderMarkdownToEmailHtml, type ComposePayload, type UploadedAttachment } from '../jmap/compose.js';
+import { getQuickAliases, parseRecipientList } from '../utils/contacts.js';
+import { clearSavedDraft, loadSavedDraft, saveDraftToStorage } from '../utils/drafts.js';
 import { formatFileSize } from '../utils/format.js';
 import { RecipientInput } from './RecipientInput.js';
 
@@ -18,6 +20,9 @@ interface ComposerFormProps {
   initialBody?: string;
   initialAttachments?: UploadedAttachment[];
   replyToEmail?: EmailFull;
+  replaceDraftId?: string;
+  draftKey?: string;
+  skipRestoreDraft?: boolean;
   hideSubject?: boolean;
   autoFocusBody?: boolean;
   borderless?: boolean;
@@ -43,6 +48,8 @@ function normalizeInitialRecipients(
   return out;
 }
 
+const AGENT_QUICK_CHIPS = ['/status', '/stop'] as const;
+
 export function ComposerForm({
   config,
   client,
@@ -53,6 +60,9 @@ export function ComposerForm({
   initialBody = '',
   initialAttachments,
   replyToEmail,
+  replaceDraftId,
+  draftKey,
+  skipRestoreDraft = false,
   hideSubject = false,
   autoFocusBody = false,
   borderless = false,
@@ -60,21 +70,42 @@ export function ComposerForm({
   onSend,
   onCancel,
 }: ComposerFormProps) {
-  const [toList, setToList] = useState<EmailAddress[]>(() => normalizeInitialRecipients(initialTo, config));
-  const [ccList, setCcList] = useState<EmailAddress[]>(() => normalizeInitialRecipients(initialCc, config));
-  const [toQuery, setToQuery] = useState('');
-  const [ccQuery, setCcQuery] = useState('');
-  const [recipientsFocused, setRecipientsFocused] = useState(
-    () => !autoFocusBody && normalizeInitialRecipients(initialTo, config).length === 0,
+  const restoredDraft = useMemo(
+    () => (draftKey && !skipRestoreDraft ? loadSavedDraft(draftKey) : null),
+    // Only evaluate on mount / key change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftKey, skipRestoreDraft],
   );
 
-  const [subject, setSubject] = useState(initialSubject);
-  const [body, setBody] = useState(initialBody);
+  const [toList, setToList] = useState<EmailAddress[]>(() => {
+    const norm = normalizeInitialRecipients(initialTo, config);
+    if (restoredDraft && restoredDraft.to.length > 0 && norm.length === 0) return restoredDraft.to;
+    return norm.length > 0 ? norm : (restoredDraft?.to ?? []);
+  });
+  const [ccList, setCcList] = useState<EmailAddress[]>(() => {
+    const norm = normalizeInitialRecipients(initialCc, config);
+    return norm.length > 0 ? norm : (restoredDraft?.cc ?? []);
+  });
+  const [toQuery, setToQuery] = useState('');
+  const [ccQuery, setCcQuery] = useState('');
+  const [recipientsFocused, setRecipientsFocused] = useState(() => {
+    const norm = normalizeInitialRecipients(initialTo, config);
+    const hasInitial = norm.length > 0 || (restoredDraft?.to.length ?? 0) > 0;
+    return !autoFocusBody && !hasInitial;
+  });
+
+  const [subject, setSubject] = useState(() => initialSubject || restoredDraft?.subject || '');
+  const [body, setBody] = useState(() => restoredDraft?.body || initialBody);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>(() => initialAttachments ?? []);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+
+  const [previewMode, setPreviewMode] = useState(false);
+  const [previewHtml, setPreviewHtml] = useState('');
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [draftRestoredNotice, setDraftRestoredNotice] = useState(() => Boolean(restoredDraft?.body));
 
   const dragDepthRef = useRef(0);
   const toInputRef = useRef<HTMLInputElement | null>(null);
@@ -88,7 +119,7 @@ export function ComposerForm({
       bodyRef.current?.focus();
     } else if (toList.length === 0) {
       toInputRef.current?.focus();
-    } else if (!hideSubject && !initialSubject) {
+    } else if (!hideSubject && !subject) {
       subjectInputRef.current?.focus();
     } else {
       bodyRef.current?.focus();
@@ -96,6 +127,42 @@ export function ComposerForm({
     // Run only on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Debounced auto-save draft to localStorage
+  useEffect(() => {
+    if (!draftKey) return;
+    const timer = setTimeout(() => {
+      saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body });
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [body, ccList, draftKey, subject, toList]);
+
+  // Render sanitized Markdown preview on demand
+  useEffect(() => {
+    if (!previewMode) return;
+    let cancelled = false;
+    (async () => {
+      const rawHtml = await renderMarkdownToEmailHtml(body || '*Nothing to preview*');
+      if (cancelled) return;
+      const clean = DOMPurify.sanitize(rawHtml, {
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
+      });
+      setPreviewHtml(clean);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [body, previewMode]);
+
+  const isReplyingToAgent = useMemo(() => {
+    const quickEmails = new Set(getQuickAliases(config).map((a) => a.email.toLowerCase()));
+    return toList.some((addr) => quickEmails.has(addr.email.toLowerCase()));
+  }, [config, toList]);
+
+  const hasUnsavedContent = useMemo(() => {
+    return body.trim().length > 0 && body.trim() !== initialBody.trim();
+  }, [body, initialBody]);
 
   const handleUploadFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files);
@@ -144,13 +211,34 @@ export function ComposerForm({
         markdownBody: body,
         attachments,
         replyToEmail,
+        replaceDraftId,
       });
+      if (draftKey) clearSavedDraft(draftKey);
       onCancel();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send message');
     } finally {
       setSending(false);
     }
+  };
+
+  const handleDiscardClick = () => {
+    if (hasUnsavedContent && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    if (draftKey) clearSavedDraft(draftKey);
+    onCancel();
+  };
+
+  const handleInsertChip = (cmd: string) => {
+    setDraftRestoredNotice(false);
+    setPreviewMode(false);
+    setBody((prev) => {
+      const trimmed = prev.trim();
+      return trimmed ? `${prev.trimEnd()}\n${cmd}` : cmd;
+    });
+    setTimeout(() => bodyRef.current?.focus(), 0);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -234,19 +322,70 @@ export function ComposerForm({
         </div>
       )}
 
-      {/* Message Body */}
+      {/* Subtle toolbar for Agent quick chips + Markdown preview toggle + Draft notice */}
+      {(isReplyingToAgent || draftRestoredNotice || body.length > 0) && (
+        <div className="px-4 py-1.5 border-b border-[var(--border)]/60 flex items-center gap-2 flex-wrap shrink-0 bg-[var(--bg)]/40">
+          {isReplyingToAgent && (
+            <div className="flex items-center gap-1.5">
+              {AGENT_QUICK_CHIPS.map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  onClick={() => handleInsertChip(cmd)}
+                  title={`Insert ${cmd} command`}
+                  className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[11px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
+                >
+                  {cmd}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {draftRestoredNotice && (
+            <span className="text-[11px] text-[var(--fg-muted)]">Draft restored</span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setPreviewMode((p) => !p)}
+            className={`ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+              previewMode
+                ? 'bg-[var(--accent-bg)] text-[var(--accent)]'
+                : 'text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)]'
+            }`}
+          >
+            {previewMode ? <Pencil className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+            {previewMode ? 'Edit' : 'Preview'}
+          </button>
+        </div>
+      )}
+
+      {/* Message Body or Markdown Preview */}
       <div className={`px-4 py-3 flex flex-col ${fillHeight ? 'flex-1 min-h-0' : ''}`}>
-        <textarea
-          ref={bodyRef}
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          onPaste={handlePaste}
-          rows={fillHeight ? undefined : 6}
-          placeholder="Write your message…"
-          className={`w-full bg-transparent text-sm leading-relaxed text-[var(--fg)] outline-none placeholder:text-[var(--fg-subtle)] ${
-            fillHeight ? 'flex-1 min-h-[160px] resize-none' : 'min-h-[120px] resize-y'
-          }`}
-        />
+        {previewMode ? (
+          <div
+            className={`w-full overflow-y-auto text-sm leading-relaxed text-[var(--fg)] [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:bg-[var(--surface-hover)] [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-xs [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border)] [&_blockquote]:pl-3 [&_blockquote]:opacity-85 [&_a]:text-[var(--accent)] [&_a]:underline ${
+              fillHeight ? 'flex-1 min-h-[160px]' : 'min-h-[120px] max-h-[360px]'
+            }`}
+            dangerouslySetInnerHTML={{ __html: previewHtml }}
+          />
+        ) : (
+          <textarea
+            ref={bodyRef}
+            value={body}
+            onChange={(e) => {
+              setBody(e.target.value);
+              if (draftRestoredNotice) setDraftRestoredNotice(false);
+              if (confirmDiscard) setConfirmDiscard(false);
+            }}
+            onPaste={handlePaste}
+            rows={fillHeight ? undefined : 6}
+            placeholder="Write your message… (Markdown supported)"
+            className={`w-full bg-transparent text-sm leading-relaxed text-[var(--fg)] outline-none placeholder:text-[var(--fg-subtle)] ${
+              fillHeight ? 'flex-1 min-h-[160px] resize-none' : 'min-h-[120px] resize-y'
+            }`}
+          />
+        )}
 
         {/* Uploaded attachments */}
         {attachments.length > 0 && (
@@ -276,7 +415,7 @@ export function ComposerForm({
       </div>
 
       {/* Footer actions */}
-      <div className="px-4 py-2.5 border-t border-[var(--border)] flex items-center justify-between shrink-0">
+      <div className="px-4 py-2.5 border-t border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -311,15 +450,37 @@ export function ComposerForm({
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="text-[11px] text-[var(--fg-subtle)] hidden sm:inline">Ctrl+Enter to send</span>
-          <button
-            type="button"
-            onClick={onCancel}
-            title="Discard"
-            className="p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--danger)] hover:bg-[var(--surface-hover)] cursor-pointer"
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
+          {confirmDiscard ? (
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-[var(--fg-muted)]">Discard draft?</span>
+              <button
+                type="button"
+                onClick={handleDiscardClick}
+                className="px-2 py-1 rounded bg-[var(--danger)] text-white font-medium cursor-pointer"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDiscard(false)}
+                className="px-2 py-1 rounded bg-[var(--surface-hover)] text-[var(--fg)] cursor-pointer"
+              >
+                Keep
+              </button>
+            </div>
+          ) : (
+            <>
+              <span className="text-[11px] text-[var(--fg-subtle)] hidden sm:inline">Ctrl+Enter to send</span>
+              <button
+                type="button"
+                onClick={handleDiscardClick}
+                title="Discard"
+                className="p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--danger)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>

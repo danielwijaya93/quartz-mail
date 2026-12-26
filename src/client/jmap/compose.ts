@@ -25,6 +25,7 @@ export interface ComposePayload {
   markdownBody: string;
   attachments?: UploadedAttachment[];
   replyToEmail?: EmailFull;
+  replaceDraftId?: string;
 }
 
 /**
@@ -316,6 +317,10 @@ export async function sendEmail(
       await client.updateEmails({}, [createdDraftId]).catch(() => {});
     }
     throw new JmapError('Email submission rejected by server', 'notSubmitted', subRes.notCreated.sub);
+  }
+
+  if (payload.replaceDraftId) {
+    await client.updateEmails({}, [payload.replaceDraftId]).catch(() => {});
   }
 
   return emailRes?.created?.draft?.id ?? '';

@@ -8,6 +8,7 @@ import {
   HEIGHT_REPORTER_SCRIPT,
   HEIGHT_REPORTER_SCRIPT_SHA256,
 } from '../src/client/utils/sanitize.js';
+import { isAttachmentPreviewable, isTextCodePreviewable } from '../src/shared/mime.js';
 import { isAllowedTailnetUser } from '../src/server/auth.js';
 import { loadServerConfig, parseAllowedTailnetUsers, type ServerConfig } from '../src/server/config.js';
 import { createApp } from '../src/server/index.js';
@@ -166,5 +167,20 @@ describe('HTML email iframe isolation & height reporter', () => {
     expect(map.get('img-1@example.com')).toBe(
       'https://mail.tailnet.ts.net/mail/api/jmap/download/acc/b1/chart.png?type=image%2Fpng',
     );
+  });
+
+  it('allows safe text/code previews while strictly blocking HTML and SVG', () => {
+    expect(isTextCodePreviewable('application/octet-stream', 'notes.md')).toBe(true);
+    expect(isTextCodePreviewable('application/json', 'data.json')).toBe(true);
+    expect(isTextCodePreviewable('application/octet-stream', 'patch.diff')).toBe(true);
+    expect(isTextCodePreviewable('application/octet-stream', 'script.py')).toBe(true);
+
+    // NEVER preview HTML or SVG inline or as text/iframe
+    expect(isTextCodePreviewable('text/html', 'evil.html')).toBe(false);
+    expect(isAttachmentPreviewable('text/html', 'evil.html')).toBe(false);
+    expect(isTextCodePreviewable('text/plain', 'disguised.html')).toBe(false);
+    expect(isTextCodePreviewable('image/svg+xml', 'evil.svg')).toBe(false);
+    expect(isAttachmentPreviewable('image/svg+xml', 'evil.svg')).toBe(false);
+    expect(isTextCodePreviewable('text/plain', 'disguised.svg')).toBe(false);
   });
 });

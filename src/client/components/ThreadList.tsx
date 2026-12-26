@@ -1,6 +1,8 @@
 import { memo, useCallback } from 'react';
 import {
   Archive,
+  ArchiveRestore,
+  Clock,
   Mail,
   MailOpen,
   Paperclip,
@@ -10,7 +12,7 @@ import {
 } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { ThreadSummary } from '../../shared/jmap-types.js';
-import { resolveDisplayContact } from '../utils/contacts.js';
+import { getAwaitingReplyAlias, resolveDisplayContact } from '../utils/contacts.js';
 import { cleanPreviewSnippet, formatListTime } from '../utils/format.js';
 
 interface ThreadRowProps {
@@ -19,11 +21,13 @@ interface ThreadRowProps {
   config: ClientConfig;
   isSelected: boolean;
   isFocused: boolean;
-  hasArchiveMailbox: boolean;
+  canArchive: boolean;
+  canRestoreToInbox: boolean;
   onToggleOne: (id: string) => void;
   onFocusAndOpen: (idx: number, threadId: string) => void;
   onToggleStar: (threadId: string) => void;
   onArchive: (threadIds: string[]) => void;
+  onMoveToInbox: (threadIds: string[]) => void;
   onTrash: (threadIds: string[]) => void;
   onMarkRead: (threadIds: string[], markRead: boolean) => void;
 }
@@ -34,11 +38,13 @@ const ThreadRow = memo(function ThreadRow({
   config,
   isSelected,
   isFocused,
-  hasArchiveMailbox,
+  canArchive,
+  canRestoreToInbox,
   onToggleOne,
   onFocusAndOpen,
   onToggleStar,
   onArchive,
+  onMoveToInbox,
   onTrash,
   onMarkRead,
 }: ThreadRowProps) {
@@ -46,122 +52,220 @@ const ThreadRow = memo(function ThreadRow({
     .map((p) => resolveDisplayContact(p, config).shorthand)
     .slice(0, 3);
   const participantStr = participantLabels.length > 0 ? participantLabels.join(', ') : '(unknown)';
+  const awaitingAlias = getAwaitingReplyAlias(thread.latestFrom, thread.latestTo, config);
+  const snippet = thread.preview ? cleanPreviewSnippet(thread.preview) : '';
+
+  const rowBg = isSelected
+    ? 'bg-[var(--surface-active)]'
+    : thread.isUnread
+      ? 'bg-[var(--surface-unread)]'
+      : 'bg-[var(--surface-read)]';
 
   return (
     <div
       role="row"
       onClick={() => onFocusAndOpen(idx, thread.threadId)}
-      className={`group flex items-center gap-3 h-10 px-4 cursor-pointer transition-colors ${
-        isSelected
-          ? 'bg-[var(--surface-active)]'
-          : thread.isUnread
-            ? 'bg-[var(--surface-unread)]'
-            : 'bg-[var(--surface-read)]'
-      } hover:bg-[var(--surface-hover)] ${isFocused ? 'ring-1 ring-inset ring-[var(--accent)]/50' : ''}`}
+      className={`group cursor-pointer transition-colors ${rowBg} hover:bg-[var(--surface-hover)] ${
+        isFocused ? 'ring-1 ring-inset ring-[var(--accent)]/50' : ''
+      }`}
     >
-      <input
-        type="checkbox"
-        checked={isSelected}
-        onClick={(e) => e.stopPropagation()}
-        onChange={() => onToggleOne(thread.threadId)}
-        aria-label={`Select ${thread.subject}`}
-        className="w-4 h-4 rounded accent-[var(--accent)] shrink-0 cursor-pointer"
-      />
+      {/* Desktop single-row layout (md+) */}
+      <div className="hidden md:flex items-center gap-3 h-10 px-4">
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onClick={(e) => e.stopPropagation()}
+          onChange={() => onToggleOne(thread.threadId)}
+          aria-label={`Select ${thread.subject}`}
+          className="w-4 h-4 rounded accent-[var(--accent)] shrink-0 cursor-pointer"
+        />
 
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleStar(thread.threadId);
-        }}
-        aria-label={thread.isStarred ? 'Unstar' : 'Star'}
-        className="p-0.5 text-[var(--fg-subtle)] hover:text-amber-500 shrink-0 cursor-pointer"
-      >
-        <Star className={`w-4 h-4 ${thread.isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
-      </button>
-
-      {/* Participants + thread count */}
-      <div className="w-44 shrink-0 flex items-center gap-1.5 min-w-0">
-        <span
-          className={`truncate text-sm ${
-            thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg)]'
-          }`}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleStar(thread.threadId);
+          }}
+          aria-label={thread.isStarred ? 'Unstar' : 'Star'}
+          className="p-0.5 text-[var(--fg-subtle)] hover:text-amber-500 shrink-0 cursor-pointer"
         >
-          {participantStr}
-        </span>
-        {thread.visibleEmailCount > 1 && (
-          <span className="text-xs text-[var(--fg-muted)] shrink-0 tabular-nums">
-            {thread.visibleEmailCount}
+          <Star className={`w-4 h-4 ${thread.isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
+        </button>
+
+        {/* Participants + thread count */}
+        <div className="w-44 shrink-0 flex items-center gap-1.5 min-w-0">
+          <span
+            className={`truncate text-sm ${
+              thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg)]'
+            }`}
+          >
+            {participantStr}
           </span>
-        )}
-      </div>
+          {thread.visibleEmailCount > 1 && (
+            <span className="text-xs text-[var(--fg-muted)] shrink-0 tabular-nums">
+              {thread.visibleEmailCount}
+            </span>
+          )}
+        </div>
 
-      {/* Subject — 1-line body snippet */}
-      <div className="flex-1 min-w-0 flex items-baseline gap-1.5 text-sm">
-        <span
-          className={`truncate max-w-[45%] shrink-0 ${
-            thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'font-normal text-[var(--fg)]'
-          }`}
-        >
-          {thread.subject}
-        </span>
-        {thread.preview && (
-          <span className="truncate text-[var(--fg-muted)] font-normal">
-            — {cleanPreviewSnippet(thread.preview)}
+        {/* Subject — 1-line body snippet + Awaiting reply badge */}
+        <div className="flex-1 min-w-0 flex items-center gap-1.5 text-sm">
+          {awaitingAlias && (
+            <span
+              title={`Waiting for reply from ${awaitingAlias.shorthand}`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[10px] font-medium shrink-0"
+            >
+              <Clock className="w-2.5 h-2.5" />
+              Awaiting reply
+            </span>
+          )}
+          <span
+            className={`truncate max-w-[45%] shrink-0 ${
+              thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'font-normal text-[var(--fg)]'
+            }`}
+          >
+            {thread.subject}
           </span>
-        )}
-      </div>
+          {snippet && (
+            <span className="truncate text-[var(--fg-muted)] font-normal">— {snippet}</span>
+          )}
+        </div>
 
-      {/* Right meta / hover quick actions (fixed height to prevent row jump on hover) */}
-      <div className="shrink-0 h-7 flex items-center gap-2">
-        {thread.hasAttachment && (
-          <Paperclip className="w-3.5 h-3.5 text-[var(--fg-muted)] group-hover:hidden" />
-        )}
+        {/* Right meta / hover quick actions */}
+        <div className="shrink-0 h-7 flex items-center gap-2">
+          {thread.hasAttachment && (
+            <Paperclip className="w-3.5 h-3.5 text-[var(--fg-muted)] group-hover:hidden" />
+          )}
 
-        <span
-          className={`text-xs tabular-nums group-hover:hidden ${
-            thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg-muted)]'
-          }`}
-        >
-          {formatListTime(thread.receivedAt)}
-        </span>
+          <span
+            className={`text-xs tabular-nums group-hover:hidden ${
+              thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+            }`}
+          >
+            {formatListTime(thread.receivedAt)}
+          </span>
 
-        <div className="hidden group-hover:flex items-center gap-1">
-          {hasArchiveMailbox && (
+          <div className="hidden group-hover:flex items-center gap-1">
+            {canRestoreToInbox && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMoveToInbox([thread.threadId]);
+                }}
+                title="Move to Inbox"
+                className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                <ArchiveRestore className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {canArchive && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onArchive([thread.threadId]);
+                }}
+                title="Archive (e)"
+                className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onArchive([thread.threadId]);
+                onTrash([thread.threadId]);
               }}
-              title="Archive (e)"
+              title="Delete (#)"
+              className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMarkRead([thread.threadId], thread.isUnread);
+              }}
+              title={thread.isUnread ? 'Mark as read' : 'Mark as unread'}
               className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
             >
-              <Archive className="w-3.5 h-3.5" />
+              {thread.isUnread ? <MailOpen className="w-3.5 h-3.5" /> : <Mail className="w-3.5 h-3.5" />}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onTrash([thread.threadId]);
-            }}
-            title="Delete (#)"
-            className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onMarkRead([thread.threadId], thread.isUnread);
-            }}
-            title={thread.isUnread ? 'Mark as read' : 'Mark as unread'}
-            className="p-1.5 rounded-md hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-          >
-            {thread.isUnread ? <MailOpen className="w-3.5 h-3.5" /> : <Mail className="w-3.5 h-3.5" />}
-          </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Mobile 2-line stacked card layout (< md) */}
+      <div className="flex md:hidden items-start gap-2.5 px-3.5 py-3">
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onClick={(e) => e.stopPropagation()}
+          onChange={() => onToggleOne(thread.threadId)}
+          aria-label={`Select ${thread.subject}`}
+          className="mt-1 w-4 h-4 rounded accent-[var(--accent)] shrink-0 cursor-pointer"
+        />
+
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`truncate text-sm ${
+                  thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg)]'
+                }`}
+              >
+                {participantStr}
+              </span>
+              {thread.visibleEmailCount > 1 && (
+                <span className="text-xs text-[var(--fg-muted)] shrink-0 tabular-nums">
+                  {thread.visibleEmailCount}
+                </span>
+              )}
+              {awaitingAlias && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[10px] font-medium shrink-0">
+                  <Clock className="w-2.5 h-2.5" />
+                  Awaiting
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {thread.hasAttachment && <Paperclip className="w-3.5 h-3.5 text-[var(--fg-muted)]" />}
+              <span
+                className={`text-xs tabular-nums ${
+                  thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg-muted)]'
+                }`}
+              >
+                {formatListTime(thread.receivedAt)}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 mt-0.5">
+            <div className="min-w-0 flex-1">
+              <div
+                className={`truncate text-sm ${
+                  thread.isUnread ? 'font-semibold text-[var(--fg)]' : 'text-[var(--fg)]'
+                }`}
+              >
+                {thread.subject}
+              </div>
+              {snippet && <div className="truncate text-xs text-[var(--fg-muted)] mt-0.5">{snippet}</div>}
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleStar(thread.threadId);
+              }}
+              aria-label={thread.isStarred ? 'Unstar' : 'Star'}
+              className="p-2 -mr-1.5 text-[var(--fg-subtle)] hover:text-amber-500 shrink-0 cursor-pointer"
+            >
+              <Star className={`w-4 h-4 ${thread.isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -170,9 +274,12 @@ const ThreadRow = memo(function ThreadRow({
 
 interface ThreadListProps {
   title: string;
+  currentRole: string | null;
+  searchQuery: string;
   threads: ThreadSummary[];
   total: number;
   loading: boolean;
+  loadingMore: boolean;
   config: ClientConfig;
   selectedIds: Set<string>;
   focusedIndex: number;
@@ -184,18 +291,23 @@ interface ThreadListProps {
   onOpenThread: (threadId: string) => void;
   onToggleStar: (threadId: string) => void;
   onArchive: (threadIds: string[]) => void;
+  onMoveToInbox: (threadIds: string[]) => void;
   onTrash: (threadIds: string[]) => void;
   onMarkRead: (threadIds: string[], markRead: boolean) => void;
   onToggleUnreadFilter: () => void;
   onToggleAttachmentsFilter: () => void;
   onRefresh: () => void;
+  onLoadMore: () => void;
 }
 
 export function ThreadList({
   title,
+  currentRole,
+  searchQuery,
   threads,
   total,
   loading,
+  loadingMore,
   config,
   selectedIds,
   focusedIndex,
@@ -207,14 +319,19 @@ export function ThreadList({
   onOpenThread,
   onToggleStar,
   onArchive,
+  onMoveToInbox,
   onTrash,
   onMarkRead,
   onToggleUnreadFilter,
   onToggleAttachmentsFilter,
   onRefresh,
+  onLoadMore,
 }: ThreadListProps) {
   const allSelected = threads.length > 0 && selectedIds.size === threads.length;
   const selectedList = [...selectedIds];
+  const canArchive = hasArchiveMailbox && currentRole !== 'archive';
+  const canRestoreToInbox = currentRole === 'archive' || currentRole === 'trash';
+  const remaining = Math.max(0, total - threads.length);
 
   const toggleAll = () => {
     if (allSelected) {
@@ -245,18 +362,29 @@ export function ThreadList({
   return (
     <div className="flex flex-col h-full bg-[var(--surface)]">
       {/* Toolbar */}
-      <div className="flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] shrink-0">
+      <div className="flex items-center gap-2 px-3.5 sm:px-4 py-2 border-b border-[var(--border)] shrink-0 overflow-x-auto">
         <input
           type="checkbox"
           checked={allSelected}
           onChange={toggleAll}
           aria-label="Select all conversations"
-          className="w-4 h-4 rounded accent-[var(--accent)] cursor-pointer"
+          className="w-4 h-4 rounded accent-[var(--accent)] cursor-pointer shrink-0"
         />
 
         {selectedList.length > 0 ? (
-          <div className="flex items-center gap-1 ml-2">
-            {hasArchiveMailbox && (
+          <div className="flex items-center gap-1 ml-1">
+            {canRestoreToInbox && (
+              <button
+                type="button"
+                onClick={() => onMoveToInbox(selectedList)}
+                title="Move to Inbox"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                <ArchiveRestore className="w-4 h-4" />
+                <span className="hidden sm:inline">Move to Inbox</span>
+              </button>
+            )}
+            {canArchive && (
               <button
                 type="button"
                 onClick={() => onArchive(selectedList)}
@@ -269,7 +397,7 @@ export function ThreadList({
             <button
               type="button"
               onClick={() => onTrash(selectedList)}
-              title="Delete (#)"
+              title={currentRole === 'trash' ? 'Delete permanently (#)' : 'Delete (#)'}
               className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
@@ -290,7 +418,7 @@ export function ThreadList({
             >
               <Mail className="w-4 h-4" />
             </button>
-            <span className="text-xs text-[var(--fg-muted)] ml-2">{selectedList.length} selected</span>
+            <span className="text-xs text-[var(--fg-muted)] ml-2 shrink-0">{selectedList.length} selected</span>
           </div>
         ) : (
           <>
@@ -298,17 +426,19 @@ export function ThreadList({
               type="button"
               onClick={onRefresh}
               title="Refresh"
-              className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+              className="p-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer shrink-0"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
 
-            <span className="text-sm font-semibold ml-1 mr-3">{title}</span>
+            <span className="text-sm font-semibold ml-1 mr-2 truncate max-w-[140px] sm:max-w-none shrink-0">
+              {searchQuery.trim() ? `Search: "${searchQuery.trim()}"` : title}
+            </span>
 
             <button
               type="button"
               onClick={onToggleUnreadFilter}
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer shrink-0 ${
                 onlyUnread
                   ? 'bg-[var(--accent-bg)] border-[var(--accent)] text-[var(--accent)]'
                   : 'border-[var(--border)] text-[var(--fg-muted)] hover:bg-[var(--surface-hover)]'
@@ -319,19 +449,19 @@ export function ThreadList({
             <button
               type="button"
               onClick={onToggleAttachmentsFilter}
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer flex items-center gap-1 ${
+              className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer flex items-center gap-1 shrink-0 ${
                 onlyAttachments
                   ? 'bg-[var(--accent-bg)] border-[var(--accent)] text-[var(--accent)]'
                   : 'border-[var(--border)] text-[var(--fg-muted)] hover:bg-[var(--surface-hover)]'
               }`}
             >
               <Paperclip className="w-3 h-3" />
-              Attachments
+              <span className="hidden sm:inline">Attachments</span>
             </button>
           </>
         )}
 
-        <div className="ml-auto text-xs text-[var(--fg-muted)] tabular-nums">
+        <div className="ml-auto text-xs text-[var(--fg-muted)] tabular-nums shrink-0 pl-2">
           {threads.length > 0 ? `1–${threads.length} of ${total}` : '0 conversations'}
         </div>
       </div>
@@ -341,25 +471,43 @@ export function ThreadList({
         {loading && threads.length === 0 ? (
           <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversations…</div>
         ) : threads.length === 0 ? (
-          <div className="p-12 text-center text-sm text-[var(--fg-muted)]">No conversations here.</div>
+          <div className="p-12 text-center text-sm text-[var(--fg-muted)]">
+            {searchQuery.trim() ? `No conversations matching "${searchQuery.trim()}".` : 'No conversations here.'}
+          </div>
         ) : (
-          threads.map((thread, idx) => (
-            <ThreadRow
-              key={thread.threadId}
-              thread={thread}
-              idx={idx}
-              config={config}
-              isSelected={selectedIds.has(thread.threadId)}
-              isFocused={idx === focusedIndex}
-              hasArchiveMailbox={hasArchiveMailbox}
-              onToggleOne={toggleOne}
-              onFocusAndOpen={handleFocusAndOpen}
-              onToggleStar={onToggleStar}
-              onArchive={onArchive}
-              onTrash={onTrash}
-              onMarkRead={onMarkRead}
-            />
-          ))
+          <>
+            {threads.map((thread, idx) => (
+              <ThreadRow
+                key={thread.threadId}
+                thread={thread}
+                idx={idx}
+                config={config}
+                isSelected={selectedIds.has(thread.threadId)}
+                isFocused={idx === focusedIndex}
+                canArchive={canArchive}
+                canRestoreToInbox={canRestoreToInbox}
+                onToggleOne={toggleOne}
+                onFocusAndOpen={handleFocusAndOpen}
+                onToggleStar={onToggleStar}
+                onArchive={onArchive}
+                onMoveToInbox={onMoveToInbox}
+                onTrash={onTrash}
+                onMarkRead={onMarkRead}
+              />
+            ))}
+            {remaining > 0 && (
+              <div className="py-4 flex justify-center bg-[var(--surface)]">
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="px-4 py-1.5 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg)] disabled:opacity-50 cursor-pointer transition-colors"
+                >
+                  {loadingMore ? 'Loading more…' : `Load more (${remaining} remaining)`}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

@@ -31,6 +31,8 @@ export interface ThreadListFilter {
   onlyUnread?: boolean;
   onlyAttachments?: boolean;
   fromEmail?: string;
+  contactEmail?: string;
+  searchText?: string;
 }
 
 export interface ThreadListResult {
@@ -86,9 +88,19 @@ export function buildJmapFilter(filter: ThreadListFilter, excludedMailboxIds: st
   if (filter.onlyStarred) conditions.push({ hasKeyword: '$flagged' });
   if (filter.onlyUnread) conditions.push({ notKeyword: '$seen' });
   if (filter.onlyAttachments) conditions.push({ hasAttachment: true });
-  if (filter.fromEmail) conditions.push({ from: filter.fromEmail });
+  if (filter.contactEmail) {
+    conditions.push({
+      operator: 'OR',
+      conditions: [{ from: filter.contactEmail }, { to: filter.contactEmail }],
+    });
+  } else if (filter.fromEmail) {
+    conditions.push({ from: filter.fromEmail });
+  }
+  if (filter.searchText?.trim()) {
+    conditions.push({ text: filter.searchText.trim() });
+  }
 
-  // When not explicitly viewing a mailbox (e.g. Starred view), exclude Trash & Junk
+  // When not explicitly viewing a mailbox (e.g. Starred, Contact, or Search view), exclude Trash & Junk
   if (!filter.mailboxId && excludedMailboxIds.length > 0) {
     conditions.push({
       operator: 'NOT',
@@ -166,6 +178,8 @@ export function buildThreadSummary(
     preview: rep.preview || '',
     receivedAt: rep.receivedAt,
     participants,
+    latestFrom: rep.from,
+    latestTo: rep.to,
     isUnread,
     isStarred,
     hasAttachment,

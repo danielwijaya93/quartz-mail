@@ -3,12 +3,19 @@ import { Maximize2, Minimize2, X } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailAddress } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
-import type { ComposePayload } from '../jmap/compose.js';
+import type { ComposePayload, UploadedAttachment } from '../jmap/compose.js';
 import { ComposerForm } from './ComposerForm.js';
 
 interface ComposeModalProps {
   open: boolean;
   initialTo?: EmailAddress[] | string;
+  initialCc?: EmailAddress[] | string;
+  initialSubject?: string;
+  initialBody?: string;
+  initialAttachments?: UploadedAttachment[];
+  replaceDraftId?: string;
+  draftKey?: string;
+  skipRestoreDraft?: boolean;
   config: ClientConfig;
   client: JmapClient;
   knownContacts: EmailAddress[];
@@ -19,6 +26,13 @@ interface ComposeModalProps {
 export function ComposeModal({
   open,
   initialTo,
+  initialCc,
+  initialSubject,
+  initialBody,
+  initialAttachments,
+  replaceDraftId,
+  draftKey = 'new',
+  skipRestoreDraft = false,
   config,
   client,
   knownContacts,
@@ -31,22 +45,24 @@ export function ComposeModal({
 
   const panel = (
     <div
-      aria-label="New Message"
-      className={`flex flex-col shadow-2xl rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden transition-all ${
+      aria-label={replaceDraftId ? 'Edit Draft' : 'New Message'}
+      className={`flex flex-col shadow-2xl border-[var(--border)] bg-[var(--surface)] overflow-hidden transition-all ${
         expanded
-          ? 'w-[min(1040px,92vw)] h-[min(780px,86vh)]'
-          : 'fixed bottom-4 right-4 z-40 w-[min(560px,calc(100vw-2rem))] h-[500px]'
+          ? 'fixed inset-0 sm:static sm:w-[min(1040px,92vw)] sm:h-[min(780px,86vh)] sm:rounded-xl sm:border'
+          : 'fixed inset-0 sm:inset-auto sm:bottom-4 sm:right-4 z-40 sm:w-[min(560px,calc(100vw-2rem))] sm:h-[520px] sm:rounded-xl sm:border'
       }`}
     >
       <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--surface-hover)] border-b border-[var(--border)] shrink-0">
-        <span className="text-sm font-semibold text-[var(--fg)]">New Message</span>
+        <span className="text-sm font-semibold text-[var(--fg)]">
+          {replaceDraftId ? 'Edit Draft' : 'New Message'}
+        </span>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
             title={expanded ? 'Exit full size' : 'Full size'}
             aria-label={expanded ? 'Exit full size' : 'Full size'}
-            className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+            className="hidden sm:inline-flex p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
           >
             {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
@@ -54,6 +70,7 @@ export function ComposeModal({
             type="button"
             onClick={onClose}
             aria-label="Close compose"
+            title="Minimize / close (draft saved)"
             className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -62,10 +79,18 @@ export function ComposeModal({
       </div>
 
       <ComposerForm
+        key={replaceDraftId || draftKey}
         config={config}
         client={client}
         knownContacts={knownContacts}
         initialTo={initialTo}
+        initialCc={initialCc}
+        initialSubject={initialSubject}
+        initialBody={initialBody}
+        initialAttachments={initialAttachments}
+        replaceDraftId={replaceDraftId}
+        draftKey={draftKey}
+        skipRestoreDraft={skipRestoreDraft}
         borderless
         fillHeight
         onSend={onSend}
@@ -81,7 +106,7 @@ export function ComposeModal({
       }}
       className={
         expanded
-          ? 'fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4'
+          ? 'fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center sm:p-4'
           : 'contents'
       }
     >

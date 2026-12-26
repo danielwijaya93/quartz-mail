@@ -11,10 +11,10 @@ const REMOTE_URL_RE = /^https?:\/\//i;
 const CSS_REMOTE_URL_RE = /url\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi;
 
 export const HEIGHT_REPORTER_SCRIPT =
-  '(function(){var last=0;function report(){var r=document.getElementById("__qm_root");var h=r?Math.ceil(r.getBoundingClientRect().height):Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0&&h!==last){last=h;parent.postMessage({type:"quartz-mail:height",height:h},"*");}}window.addEventListener("load",report);if(window.ResizeObserver){var el=document.getElementById("__qm_root")||document.documentElement;new ResizeObserver(report).observe(el);}report();})();';
+  '(function(){var last=0;function report(){var r=document.getElementById("__qm_root");var h=r?Math.ceil(r.getBoundingClientRect().height):Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0&&h!==last){last=h;parent.postMessage({type:"quartz-mail:height",height:h},"*");}}function wireCopy(){var pres=document.querySelectorAll("#__qm_root pre");for(var i=0;i<pres.length;i++){var p=pres[i];if(p.dataset.qmCopy)continue;p.dataset.qmCopy="1";var txt=(p.querySelector("code")||p).innerText||"";p.style.position="relative";var b=document.createElement("button");b.type="button";b.className="__qm_copy_btn";b.textContent="Copy";(function(t,btn){btn.addEventListener("click",function(){parent.postMessage({type:"quartz-mail:copy",text:t},"*");btn.textContent="Copied";setTimeout(function(){btn.textContent="Copy";},1500);});})(txt,b);p.appendChild(b);}}window.addEventListener("load",report);if(window.ResizeObserver){var el=document.getElementById("__qm_root")||document.documentElement;new ResizeObserver(report).observe(el);}wireCopy();report();})();';
 
 // Keep in sync with base64(SHA-256(HEIGHT_REPORTER_SCRIPT)) — verified in tests/security.test.ts
-export const HEIGHT_REPORTER_SCRIPT_SHA256 = 'Dj2dHVJYCjt10kYDhqRht7BSFw17evQYbHrjkvYMA/0=';
+export const HEIGHT_REPORTER_SCRIPT_SHA256 = 'VvDVP9QE+eygXF57ZoLIDxAvwed2CQir5QQ8+q3YJQc=';
 
 function getDefaultOrigin(): string | undefined {
   if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
@@ -112,6 +112,11 @@ export function prepareEmailIframeDoc(
     processed = processed.replace(CSS_REMOTE_URL_RE, 'none');
   }
 
+  // Wrap top-level tables in horizontal-scroll wrappers so wide tables never clip
+  processed = processed.replace(/<table\b[\s\S]*?<\/table>/gi, (tableHtml) => {
+    return `<div class="__qm_table_wrap">${tableHtml}</div>`;
+  });
+
   // Ensure links open in a new tab safely
   processed = processed.replace(/<a\b([^>]*)>/gi, (_full, attrs: string) => {
     const cleaned = attrs
@@ -147,15 +152,26 @@ export function prepareEmailIframeDoc(
   const linkColor = options.isDarkSurface ? '#60a5fa' : '#2563eb';
   const borderColor = options.isDarkSurface ? '#2e323d' : '#e5e7eb';
   const codeBg = options.isDarkSurface ? '#232732' : '#f3f4f6';
+  const copyBtnBg = options.isDarkSurface ? '#334155' : '#e2e8f0';
+  const copyBtnFg = options.isDarkSurface ? '#f1f5f9' : '#0f172a';
+  // Refined dark-mode CSS: keeps body/structural blocks dark & readable without
+  // wiping explicit background/text colors on badges, diff spans, <mark>, <ins>, <del>.
   const darkOverrideCss = options.isDarkSurface
     ? `
-  body, div, p, li, span, td, th, h1, h2, h3, h4, h5, h6 {
-    background-color: transparent !important;
-    color: inherit !important;
+  body {
+    background-color: ${bg};
+    color: ${fg};
   }
-  code, pre {
-    background-color: ${codeBg} !important;
-    color: #f1f5f9 !important;
+  p, li, td, th, h1, h2, h3, h4, h5, h6 {
+    color: inherit;
+  }
+  pre {
+    background-color: ${codeBg};
+    color: #f1f5f9;
+  }
+  code {
+    background-color: ${codeBg};
+    color: #f1f5f9;
   }`
     : '';
 
@@ -180,6 +196,11 @@ export function prepareEmailIframeDoc(
     display: flow-root;
     padding-bottom: 6px;
   }
+  .__qm_table_wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    margin: 0.5em 0;
+  }
   a { color: ${linkColor} !important; }
   img { max-width: 100%; height: auto; }
   pre, code {
@@ -188,8 +209,23 @@ export function prepareEmailIframeDoc(
     border-radius: 4px;
   }
   code { padding: 0.15em 0.35em; font-size: 0.9em; }
-  pre { padding: 12px; overflow-x: auto; }
+  pre { padding: 12px; padding-right: 60px; overflow-x: auto; position: relative; }
   pre code { padding: 0; background: transparent !important; }
+  .__qm_copy_btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    border: 1px solid ${borderColor};
+    border-radius: 5px;
+    background: ${copyBtnBg};
+    color: ${copyBtnFg};
+    cursor: pointer;
+    opacity: 0.8;
+  }
+  .__qm_copy_btn:hover { opacity: 1; }
   blockquote {
     margin: 0.75em 0;
     padding: 0.25em 1em;

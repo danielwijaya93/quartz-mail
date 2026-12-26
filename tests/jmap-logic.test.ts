@@ -11,11 +11,17 @@ import {
   stripAngleBrackets,
   stripHtmlToText,
 } from '../src/client/jmap/compose.js';
-import { buildThreadSummary, fetchThreadList, type LightweightMember } from '../src/client/jmap/queries.js';
-import { expandRecipientToken, parseRecipientList, resolveDisplayContact } from '../src/client/utils/contacts.js';
-import { cleanPreviewSnippet } from '../src/client/utils/format.js';
+import { buildJmapFilter, buildThreadSummary, fetchThreadList, type LightweightMember } from '../src/client/jmap/queries.js';
+import {
+  expandRecipientToken,
+  getAwaitingReplyAlias,
+  parseRecipientList,
+  resolveDisplayContact,
+} from '../src/client/utils/contacts.js';
+import { cleanPreviewSnippet, formatListTime, linkifyPlainText } from '../src/client/utils/format.js';
 import { LruCache } from '../src/client/utils/lru.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../src/client/utils/quotes.js';
+import { decodeHashRoute, encodeHashRoute } from '../src/client/utils/routing.js';
 
 const TEST_CONFIG: ClientConfig = {
   accountEmail: 'user@example.internal',
@@ -339,5 +345,100 @@ describe('Wave 2 performance & delta sync helpers', () => {
     expect(calls[1]).toHaveLength(3);
     expect(res.emailState).toBe('es1');
     expect(res.threads[0]?.visibleEmailCount).toBe(6);
+  });
+});
+
+describe('Wave 3 search, routing, agent inbox & formatting helpers', () => {
+  it('builds JMAP OR filter for Quick Contacts and text filter for search', () => {
+    const contactFilter = buildJmapFilter({ contactEmail: 'quartz@example.internal' }, ['mb-trash', 'mb-junk']);
+    expect(contactFilter).toEqual({
+      operator: 'AND',
+      conditions: [
+        {
+          operator: 'OR',
+          conditions: [{ from: 'quartz@example.internal' }, { to: 'quartz@example.internal' }],
+        },
+        {
+          operator: 'NOT',
+          conditions: [{ inMailbox: 'mb-trash' }, { inMailbox: 'mb-junk' }],
+        },
+      ],
+    });
+
+    const searchFilter = buildJmapFilter({ searchText: '  deploy log  ' }, ['mb-trash']);
+    expect(searchFilter).toEqual({
+      operator: 'AND',
+      conditions: [
+        { text: 'deploy log' },
+        { operator: 'NOT', conditions: [{ inMailbox: 'mb-trash' }] },
+      ],
+    });
+  });
+
+  it('encodes and decodes URL hash routes cleanly', () => {
+    const mailboxes: Mailbox[] = [
+      { id: 'm-in', name: 'Inbox', parentId: null, role: 'inbox', sortOrder: 0, totalEmails: 1, unreadEmails: 1, totalThreads: 1, unreadThreads: 1 },
+      { id: 'm-custom', name: 'Alerts', parentId: null, role: null, sortOrder: 1, totalEmails: 1, unreadEmails: 0, totalThreads: 1, unreadThreads: 0 },
+    ];
+
+    const h1 = encodeHashRoute({ kind: 'mailbox', mailboxId: 'm-in' }, 'T-42', mailboxes);
+    expect(h1).toBe('#inbox/t/T-42');
+    expect(decodeHashRoute(h1, mailboxes, TEST_CONFIG)).toEqual({
+      nav: { kind: 'mailbox', mailboxId: 'm-in' },
+      threadId: 'T-42',
+    });
+
+    const h2 = encodeHashRoute({ kind: 'contact', email: 'quartz@example.internal', shorthand: 'quartz' }, null, mailboxes);
+    expect(h2).toBe('#contact/quartz');
+    expect(decodeHashRoute(h2, mailboxes, TEST_CONFIG)).toEqual({
+      nav: { kind: 'contact', email: 'quartz@example.internal', shorthand: 'quartz' },
+      threadId: null,
+    });
+
+    const h3 = encodeHashRoute({ kind: 'mailbox', mailboxId: 'm-custom' }, null, mailboxes);
+    expect(h3).toBe('#box/m-custom');
+    expect(decodeHashRoute(h3, mailboxes, TEST_CONFIG)).toEqual({
+      nav: { kind: 'mailbox', mailboxId: 'm-custom' },
+      threadId: null,
+    });
+  });
+
+  it('detects awaiting reply alias only when me sent the latest message to a configured quick alias', () => {
+    const waiting = getAwaitingReplyAlias(
+      [{ email: 'user@example.internal' }],
+      [{ email: 'quartz@example.internal' }],
+      TEST_CONFIG,
+    );
+    expect(waiting?.shorthand).toBe('quartz');
+
+    const incoming = getAwaitingReplyAlias(
+      [{ email: 'quartz@example.internal' }],
+      [{ email: 'user@example.internal' }],
+      TEST_CONFIG,
+    );
+    expect(incoming).toBeNull();
+
+    const external = getAwaitingReplyAlias(
+      [{ email: 'user@example.internal' }],
+      [{ email: 'external@other.com' }],
+      TEST_CONFIG,
+    );
+    expect(external).toBeNull();
+  });
+
+  it('formats relative timestamps and linkifies plain-text URLs safely', () => {
+    const now = new Date('2026-12-26T12:00:00Z');
+    expect(formatListTime('2026-12-26T11:59:30Z', now)).toBe('just now');
+    expect(formatListTime('2026-12-26T11:55:00Z', now)).toBe('5m ago');
+    expect(formatListTime('2026-12-26T09:30:00Z', now)).toBe('2h ago');
+
+    const segments = linkifyPlainText('Check https://example.com/path_(1), and http://test.dev/ok.');
+    expect(segments).toEqual([
+      'Check ',
+      { url: 'https://example.com/path_(1)', label: 'https://example.com/path_(1)' },
+      ', and ',
+      { url: 'http://test.dev/ok', label: 'http://test.dev/ok' },
+      '.',
+    ]);
   });
 });

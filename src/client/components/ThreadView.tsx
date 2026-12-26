@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Archive,
+  ArchiveRestore,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Clock,
   Forward,
   Mail,
   Reply,
@@ -21,11 +23,13 @@ import {
   type ComposePayload,
   type UploadedAttachment,
 } from '../jmap/compose.js';
+import { getAwaitingReplyAlias } from '../utils/contacts.js';
 import { ComposerForm } from './ComposerForm.js';
 import { MessageCard } from './MessageCard.js';
 
 interface ThreadViewProps {
   threadId: string;
+  currentRole: string | null;
   emails: EmailFull[];
   loading: boolean;
   config: ClientConfig;
@@ -42,20 +46,24 @@ interface ThreadViewProps {
   onPrev: () => void;
   onNext: () => void;
   onArchive: () => void;
+  onMoveToInbox: () => void;
   onTrash: () => void;
   onMarkUnread: () => void;
   onToggleExpand: (emailId: string) => void;
   onExpandOrCollapseAll: () => void;
   onToggleStarMessage: (emailId: string) => void;
   onLoadFullBody: (emailId: string) => void;
+  onEditDraft: (email: EmailFull) => void;
   onSend: (payload: ComposePayload) => Promise<void>;
   onPreviewAttachment: (att: EmailBodyPart) => void;
+  onNotify: (msg: string) => void;
 }
 
 type ReplyMode = 'reply' | 'reply-all' | 'forward';
 
 export function ThreadView({
   threadId,
+  currentRole,
   emails,
   loading,
   config,
@@ -72,14 +80,17 @@ export function ThreadView({
   onPrev,
   onNext,
   onArchive,
+  onMoveToInbox,
   onTrash,
   onMarkUnread,
   onToggleExpand,
   onExpandOrCollapseAll,
   onToggleStarMessage,
   onLoadFullBody,
+  onEditDraft,
   onSend,
   onPreviewAttachment,
+  onNotify,
 }: ThreadViewProps) {
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
   const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
@@ -110,6 +121,10 @@ export function ThreadView({
   const latest = emails[emails.length - 1];
   const subject = emails[0]?.subject?.trim() || '(no subject)';
   const allExpanded = emails.length > 0 && emails.every((e) => expandedIds.has(e.id));
+  const awaitingAlias = latest ? getAwaitingReplyAlias(latest.from, latest.to, config) : null;
+
+  const canArchive = hasArchiveMailbox && currentRole !== 'archive';
+  const canRestoreToInbox = currentRole === 'archive' || currentRole === 'trash';
 
   // Collect mailbox chips for this thread
   const threadMailboxNames = mailboxes
@@ -147,7 +162,7 @@ export function ThreadView({
   return (
     <div className="flex flex-col h-full bg-[var(--surface)]">
       {/* Sticky action bar */}
-      <div className="flex items-center gap-1.5 px-4 py-2 border-b border-[var(--border)] shrink-0 bg-[var(--surface)]">
+      <div className="flex items-center gap-1.5 px-3 sm:px-4 py-2 border-b border-[var(--border)] shrink-0 bg-[var(--surface)]">
         <button
           type="button"
           onClick={onBack}
@@ -159,7 +174,18 @@ export function ThreadView({
 
         <div className="h-4 w-px bg-[var(--border)] mx-1" />
 
-        {hasArchiveMailbox && (
+        {canRestoreToInbox && (
+          <button
+            type="button"
+            onClick={onMoveToInbox}
+            title="Move to Inbox"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+          >
+            <ArchiveRestore className="w-4 h-4" />
+            <span className="hidden sm:inline">Move to Inbox</span>
+          </button>
+        )}
+        {canArchive && (
           <button
             type="button"
             onClick={onArchive}
@@ -172,7 +198,7 @@ export function ThreadView({
         <button
           type="button"
           onClick={onTrash}
-          title="Delete (#)"
+          title={currentRole === 'trash' ? 'Delete permanently (#)' : 'Delete (#)'}
           className="p-2 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
         >
           <Trash2 className="w-4 h-4" />
@@ -225,8 +251,8 @@ export function ThreadView({
         ) : (
           <div className="max-w-4xl mx-auto pb-16">
             {/* Subject Header + Mailbox chips */}
-            <div className="px-5 pt-5 pb-3 flex flex-wrap items-center gap-2.5 border-b border-[var(--border)]">
-              <h1 className="text-xl font-medium text-[var(--fg)]">{subject}</h1>
+            <div className="px-4 sm:px-5 pt-5 pb-3 flex flex-wrap items-center gap-2.5 border-b border-[var(--border)]">
+              <h1 className="text-lg sm:text-xl font-medium text-[var(--fg)]">{subject}</h1>
               {threadMailboxNames.map((name) => (
                 <span
                   key={name}
@@ -240,7 +266,6 @@ export function ThreadView({
             {/* Stacked Messages with Gmail-style middle collapse for long threads */}
             <div>
               {(() => {
-                // If >= 6 messages and middle messages are all collapsed, fold middle behind a Gmail-style pill
                 const canFoldMiddle =
                   !showMiddleCollapsed &&
                   emails.length >= 6 &&
@@ -257,8 +282,10 @@ export function ThreadView({
                       onToggleExpand={() => onToggleExpand(email.id)}
                       onToggleStar={() => onToggleStarMessage(email.id)}
                       onReply={(target) => setReplyState({ mode: 'reply', target })}
+                      onEditDraft={onEditDraft}
                       onLoadFullBody={() => onLoadFullBody(email.id)}
                       onPreviewAttachment={onPreviewAttachment}
+                      onNotify={onNotify}
                     />
                   </div>
                 );
@@ -277,7 +304,7 @@ export function ThreadView({
                     <button
                       type="button"
                       onClick={() => setShowMiddleCollapsed(true)}
-                      className="w-full flex items-center gap-3 px-5 py-2 border-b border-[var(--border)] bg-[var(--bg)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] transition-colors cursor-pointer"
+                      className="w-full flex items-center gap-3 px-4 sm:px-5 py-2 border-b border-[var(--border)] bg-[var(--bg)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] transition-colors cursor-pointer"
                     >
                       <span className="w-8 h-6 rounded-full border border-[var(--border)] bg-[var(--surface)] flex items-center justify-center font-semibold tabular-nums">
                         {middleCount}
@@ -292,9 +319,17 @@ export function ThreadView({
               })()}
             </div>
 
+            {/* Subtle Agent Status Banner when latest message was sent by me to an agent alias */}
+            {awaitingAlias && (
+              <div className="mx-4 sm:mx-5 mt-3 px-3.5 py-2 rounded-lg bg-amber-500/8 border border-amber-500/20 flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span>Waiting for {awaitingAlias.label || awaitingAlias.shorthand}…</span>
+              </div>
+            )}
+
             {/* Bottom Gmail-style Reply / Reply All / Forward actions or Inline Composer */}
             {latest && (
-              <div className="px-5 pt-4">
+              <div className="px-4 sm:px-5 pt-4">
                 {replyState ? (
                   (() => {
                     const init = buildReplyInitials(replyState.mode, replyState.target);
@@ -310,6 +345,8 @@ export function ThreadView({
                         initialBody={init.body}
                         initialAttachments={init.attachments}
                         replyToEmail={init.replyToEmail}
+                        draftKey={replyState.mode === 'forward' ? `fwd-${threadId}` : threadId}
+                        skipRestoreDraft={replyState.mode === 'forward'}
                         hideSubject={replyState.mode !== 'forward'}
                         autoFocusBody={replyState.mode !== 'forward'}
                         onSend={onSend}
@@ -318,7 +355,7 @@ export function ThreadView({
                     );
                   })()
                 ) : (
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
                       onClick={() => setReplyState({ mode: 'reply', target: latest })}

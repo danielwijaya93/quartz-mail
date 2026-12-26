@@ -1,8 +1,21 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronUp, Download, Eye, Image as ImageIcon, Paperclip, Reply, Star, Sun } from 'lucide-react';
+import {
+  Check,
+  ChevronUp,
+  Copy,
+  Download,
+  Eye,
+  FileEdit,
+  Image as ImageIcon,
+  Paperclip,
+  Reply,
+  Star,
+  Sun,
+} from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailBodyPart, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
+import { stripHtmlToText } from '../jmap/compose.js';
 import { useTheme } from '../state/ThemeContext.js';
 import { resolveDisplayContact } from '../utils/contacts.js';
 import {
@@ -11,6 +24,7 @@ import {
   formatFullDateTime,
   formatListTime,
   isPreviewableMime,
+  linkifyPlainText,
 } from '../utils/format.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../utils/quotes.js';
 import { buildCidMap, prepareEmailIframeDoc } from '../utils/sanitize.js';
@@ -24,8 +38,29 @@ interface MessageCardProps {
   onToggleExpand: () => void;
   onToggleStar: () => void;
   onReply: (email: EmailFull) => void;
+  onEditDraft?: (email: EmailFull) => void;
   onLoadFullBody: () => void;
   onPreviewAttachment: (att: EmailBodyPart) => void;
+  onNotify?: (msg: string) => void;
+}
+
+function renderLinkifiedText(text: string) {
+  const segments = linkifyPlainText(text);
+  return segments.map((seg, idx) =>
+    typeof seg === 'string' ? (
+      <span key={idx}>{seg}</span>
+    ) : (
+      <a
+        key={idx}
+        href={seg.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[var(--accent)] hover:underline break-all"
+      >
+        {seg.label}
+      </a>
+    ),
+  );
 }
 
 export const MessageCard = memo(function MessageCard({
@@ -37,19 +72,23 @@ export const MessageCard = memo(function MessageCard({
   onToggleExpand,
   onToggleStar,
   onReply,
+  onEditDraft,
   onLoadFullBody,
   onPreviewAttachment,
+  onNotify,
 }: MessageCardProps) {
   const [showQuotes, setShowQuotes] = useState(false);
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
   const [forceLightCard, setForceLightCard] = useState(false);
   const [iframeHeight, setIframeHeight] = useState(28);
+  const [copiedMsg, setCopiedMsg] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const { isDark: isDarkTheme } = useTheme();
   const renderDark = isDarkTheme && !forceLightCard;
 
   const sender = resolveDisplayContact(email.from?.[0], config);
   const isStarred = Boolean(email.keywords['$flagged']);
+  const isDraft = Boolean(email.keywords['$draft']);
 
   const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
   const textPartId = email.textBody?.[0]?.partId ?? null;
@@ -96,32 +135,55 @@ export const MessageCard = memo(function MessageCard({
     });
   }, [email.attachments, preparedHtml?.usedInlineCids]);
 
-  // Auto-resize the sandboxed (opaque-origin) iframe from its hash-pinned
-  // height-reporter script. Validate the sender window strictly: only
-  // messages actually posted by *this* iframe are accepted.
+  // Auto-resize & code-block copy handler from our hash-pinned iframe script.
+  // Strictly validates event.source === iframe.contentWindow.
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe || !expanded || !preparedHtml) return;
 
     const onMessage = (event: MessageEvent) => {
       if (event.source !== iframe.contentWindow) return;
-      const data = event.data as { type?: unknown; height?: unknown } | null;
-      if (!data || data.type !== 'quartz-mail:height') return;
-      const h =
-        typeof data.height === 'number' && Number.isFinite(data.height) ? Math.ceil(data.height) : 0;
-      if (h > 0) setIframeHeight(Math.min(Math.max(h, 24), 20000));
+      const data = event.data as { type?: unknown; height?: unknown; text?: unknown } | null;
+      if (!data) return;
+      if (data.type === 'quartz-mail:height') {
+        const h =
+          typeof data.height === 'number' && Number.isFinite(data.height) ? Math.ceil(data.height) : 0;
+        if (h > 0) setIframeHeight(Math.min(Math.max(h, 24), 20000));
+      } else if (data.type === 'quartz-mail:copy' && typeof data.text === 'string') {
+        navigator.clipboard
+          ?.writeText(data.text)
+          .then(() => onNotify?.('Code copied'))
+          .catch(() => onNotify?.('Clipboard unavailable'));
+      }
     };
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [expanded, preparedHtml]);
+  }, [expanded, onNotify, preparedHtml]);
+
+  const handleCopyMessageText = () => {
+    const raw = textValue?.value?.trim()
+      ? textValue.value
+      : htmlValue?.value?.trim()
+        ? stripHtmlToText(htmlValue.value)
+        : email.preview || '';
+    if (!raw) return;
+    navigator.clipboard
+      ?.writeText(raw)
+      .then(() => {
+        setCopiedMsg(true);
+        onNotify?.('Message copied');
+        setTimeout(() => setCopiedMsg(false), 1500);
+      })
+      .catch(() => onNotify?.('Clipboard unavailable'));
+  };
 
   // --- Collapsed Gmail-style single-line card ---
   if (!expanded) {
     return (
       <div
         onClick={onToggleExpand}
-        className="flex items-center gap-3 px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
+        className="flex items-center gap-3 px-4 sm:px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
       >
         <div
           className="w-8 h-8 rounded-full text-white text-xs font-semibold flex items-center justify-center shrink-0"
@@ -132,6 +194,9 @@ export const MessageCard = memo(function MessageCard({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold text-[var(--fg)] shrink-0">{sender.shorthand}</span>
+            {isDraft && (
+              <span className="text-[11px] font-semibold text-[var(--danger)] shrink-0">Draft</span>
+            )}
             <span className="text-sm text-[var(--fg-muted)] truncate flex-1">{cleanPreviewSnippet(email.preview)}</span>
           </div>
         </div>
@@ -159,7 +224,7 @@ export const MessageCard = memo(function MessageCard({
   const ccLabels = (email.cc ?? []).map((a) => resolveDisplayContact(a, config).shorthand).join(', ');
 
   return (
-    <article className="border-b border-[var(--border)] bg-[var(--surface)] px-5 py-4">
+    <article className="border-b border-[var(--border)] bg-[var(--surface)] px-4 sm:px-5 py-4">
       {/* Message Header — click anywhere on header to collapse */}
       <div
         onClick={onToggleExpand}
@@ -174,23 +239,48 @@ export const MessageCard = memo(function MessageCard({
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-baseline gap-2 min-w-0">
               <span className="text-sm font-semibold text-[var(--fg)]">{sender.shorthand}</span>
-              <span className="text-xs text-[var(--fg-muted)] truncate">&lt;{sender.email}&gt;</span>
+              {isDraft && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--danger)]/10 text-[var(--danger)] text-[11px] font-semibold">
+                  Draft
+                </span>
+              )}
+              <span className="text-xs text-[var(--fg-muted)] truncate hidden sm:inline">&lt;{sender.email}&gt;</span>
             </div>
 
             <div
-              className="flex items-center gap-1 shrink-0 text-xs text-[var(--fg-muted)]"
+              className="flex items-center gap-0.5 sm:gap-1 shrink-0 text-xs text-[var(--fg-muted)]"
               onClick={(e) => e.stopPropagation()}
             >
               <span
-                className="mr-1 cursor-pointer"
+                className="mr-1 cursor-pointer hidden sm:inline"
                 onClick={onToggleExpand}
                 title={formatFullDateTime(email.receivedAt)}
               >
                 {formatFullDateTime(email.receivedAt)}
               </span>
+              <span className="mr-1 sm:hidden tabular-nums">{formatListTime(email.receivedAt)}</span>
+              {isDraft && onEditDraft && (
+                <button
+                  type="button"
+                  onClick={() => onEditDraft(email)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--accent-bg)] text-[var(--accent)] font-medium hover:brightness-95 cursor-pointer mr-1"
+                >
+                  <FileEdit className="w-3.5 h-3.5" />
+                  Edit draft
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleCopyMessageText}
+                title="Copy message text"
+                aria-label="Copy message text"
+                className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                {copiedMsg ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
               {isDarkTheme && preparedHtml && (
                 <button
                   type="button"
@@ -229,7 +319,7 @@ export const MessageCard = memo(function MessageCard({
             </div>
           </div>
 
-          <div className="text-xs text-[var(--fg-muted)] mt-0.5">
+          <div className="text-xs text-[var(--fg-muted)] mt-0.5 truncate">
             to {toLabels || 'me'}
             {ccLabels ? ` · cc ${ccLabels}` : ''}
           </div>
@@ -238,15 +328,15 @@ export const MessageCard = memo(function MessageCard({
 
       {/* Remote images blocked notice */}
       {preparedHtml?.hasBlockedRemoteImages && !allowRemoteImages && (
-        <div className="mt-3 ml-12 flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[var(--surface-hover)] text-xs text-[var(--fg-muted)]">
+        <div className="mt-3 ml-0 sm:ml-12 flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-[var(--surface-hover)] text-xs text-[var(--fg-muted)]">
           <span className="flex items-center gap-2">
-            <ImageIcon className="w-3.5 h-3.5" />
+            <ImageIcon className="w-3.5 h-3.5 shrink-0" />
             Remote images were hidden to protect your privacy.
           </span>
           <button
             type="button"
             onClick={() => setAllowRemoteImages(true)}
-            className="text-[var(--accent)] font-medium hover:underline cursor-pointer"
+            className="text-[var(--accent)] font-medium hover:underline cursor-pointer shrink-0"
           >
             Display images
           </button>
@@ -254,7 +344,7 @@ export const MessageCard = memo(function MessageCard({
       )}
 
       {/* Body */}
-      <div className="mt-4 ml-12">
+      <div className="mt-4 ml-0 sm:ml-12">
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
@@ -279,7 +369,7 @@ export const MessageCard = memo(function MessageCard({
           </div>
         ) : plainSplit ? (
           <div className="text-sm leading-relaxed whitespace-pre-wrap break-words text-[var(--fg)]">
-            {plainSplit.main}
+            {renderLinkifiedText(plainSplit.main)}
             {plainSplit.quoted && (
               <div className="mt-2">
                 <button
@@ -292,7 +382,7 @@ export const MessageCard = memo(function MessageCard({
                 </button>
                 {showQuotes && (
                   <div className="mt-2 pl-3 border-l-2 border-[var(--border)] text-[var(--fg-muted)]">
-                    {plainSplit.quoted}
+                    {renderLinkifiedText(plainSplit.quoted)}
                   </div>
                 )}
               </div>
@@ -321,7 +411,7 @@ export const MessageCard = memo(function MessageCard({
             {visibleAttachments.map((att, idx) => {
               const name = att.name || `attachment-${idx + 1}`;
               const downloadHref = client.buildDownloadUrl(att.blobId!, name, att.type, true);
-              const canPreview = isPreviewableMime(att.type);
+              const canPreview = isPreviewableMime(att.type, name);
               return (
                 <div
                   key={`${att.blobId}-${idx}`}

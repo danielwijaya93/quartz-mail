@@ -88,6 +88,8 @@ export interface ThreadSummary {
   preview: string;
   receivedAt: string;
   participants: EmailAddress[];
+  latestFrom?: EmailAddress[] | null;
+  latestTo?: EmailAddress[] | null;
   isUnread: boolean;
   isStarred: boolean;
   hasAttachment: boolean;

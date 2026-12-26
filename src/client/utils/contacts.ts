@@ -131,3 +131,26 @@ export function parseRecipientList(input: string, config: ClientConfig): EmailAd
 export function getQuickAliases(config: ClientConfig): ContactAlias[] {
   return config.aliases.filter((a) => a.email.toLowerCase() !== config.accountEmail.toLowerCase());
 }
+
+/**
+ * Returns the configured quick alias when the latest message was sent by `me`
+ * to a configured agent/contact alias (so the UI can display an "Awaiting reply" badge).
+ */
+export function getAwaitingReplyAlias(
+  from: EmailAddress[] | null | undefined,
+  to: EmailAddress[] | null | undefined,
+  config: ClientConfig,
+): ContactAlias | null {
+  const senderEmail = from?.[0]?.email?.trim().toLowerCase();
+  if (!senderEmail || senderEmail !== config.accountEmail.toLowerCase()) {
+    return null;
+  }
+  const quick = getQuickAliases(config);
+  if (quick.length === 0 || !to || to.length === 0) return null;
+  for (const recipient of to) {
+    const email = recipient.email?.trim().toLowerCase();
+    const match = quick.find((a) => a.email.toLowerCase() === email);
+    if (match) return match;
+  }
+  return null;
+}

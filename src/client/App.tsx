@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { Keyboard, Menu } from 'lucide-react';
-import type { EmailAddress, EmailBodyPart } from '../shared/jmap-types.js';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Keyboard, Menu, Search, X } from 'lucide-react';
+import type { EmailAddress, EmailBodyPart, EmailFull } from '../shared/jmap-types.js';
+import { stripHtmlToText, type UploadedAttachment } from './jmap/compose.js';
 import { useMailApp } from './state/useMailApp.js';
 import { Sidebar } from './components/Sidebar.js';
 import { ThemeToggle } from './components/ThemeToggle.js';
@@ -23,14 +24,95 @@ function isTypingTarget(el: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
 
+interface ComposeDraftInit {
+  to?: EmailAddress[] | string;
+  cc?: EmailAddress[] | string;
+  subject?: string;
+  body?: string;
+  attachments?: UploadedAttachment[];
+  replaceDraftId?: string;
+  draftKey?: string;
+  skipRestoreDraft?: boolean;
+}
+
 export function App() {
   const app = useMailApp();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
-  const [composeInitialTo, setComposeInitialTo] = useState<string | undefined>(undefined);
+  const [composeInit, setComposeInit] = useState<ComposeDraftInit>({});
   const [previewAttachment, setPreviewAttachment] = useState<EmailBodyPart | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [replyTrigger, setReplyTrigger] = useState(0);
+
+  const [searchInput, setSearchInput] = useState('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const confirmDeleteDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  // Sync search input when cleared via navigation
+  useEffect(() => {
+    if (app.searchQuery === '' && searchInput !== '') {
+      setSearchInput('');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [app.searchQuery]);
+
+  // Open/close native permanent-delete confirmation dialog
+  useEffect(() => {
+    const dialog = confirmDeleteDialogRef.current;
+    if (!dialog) return;
+    if (app.pendingPermanentDelete && !dialog.open) {
+      dialog.showModal();
+    } else if (!app.pendingPermanentDelete && dialog.open) {
+      dialog.close();
+    }
+  }, [app.pendingPermanentDelete]);
+
+  const handleSearchChange = (value: string) => {
+    setSearchInput(value);
+    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = setTimeout(() => {
+      app.runSearch(value);
+    }, 250);
+  };
+
+  const handleClearSearch = useCallback(() => {
+    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    setSearchInput('');
+    app.runSearch('');
+  }, [app]);
+
+  const handleEditDraft = useCallback((email: EmailFull) => {
+    const textPartId = email.textBody?.[0]?.partId ?? null;
+    const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
+    const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
+    const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
+    const body = textVal?.trim()
+      ? textVal
+      : htmlVal?.trim()
+        ? stripHtmlToText(htmlVal)
+        : email.preview || '';
+    const attachments: UploadedAttachment[] = (email.attachments ?? [])
+      .filter((att): att is typeof att & { blobId: string } => Boolean(att.blobId))
+      .map((att) => ({
+        blobId: att.blobId,
+        name: att.name || 'attachment',
+        type: att.type || 'application/octet-stream',
+        size: att.size,
+      }));
+    setComposeInit({
+      to: email.to ?? [],
+      cc: email.cc ?? [],
+      subject: email.subject?.trim() || '',
+      body,
+      attachments,
+      replaceDraftId: email.id,
+      draftKey: `draft-${email.id}`,
+      skipRestoreDraft: true,
+    });
+    setComposeOpen(true);
+  }, []);
 
   const knownContacts = useMemo<EmailAddress[]>(() => {
     const seen = new Set<string>();
@@ -52,29 +134,48 @@ export function App() {
     composeOpen,
     shortcutsOpen,
     previewAttachment,
+    mobileSidebarOpen,
   });
-  shortcutStateRef.current = { app, composeOpen, shortcutsOpen, previewAttachment };
+  shortcutStateRef.current = { app, composeOpen, shortcutsOpen, previewAttachment, mobileSidebarOpen };
 
   // Stable global keyboard shortcuts listener (attached once)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      const { app: cur, composeOpen: isCompose, shortcutsOpen: isHelp, previewAttachment: preview } =
-        shortcutStateRef.current;
+      const {
+        app: cur,
+        composeOpen: isCompose,
+        shortcutsOpen: isHelp,
+        previewAttachment: preview,
+        mobileSidebarOpen: isDrawer,
+      } = shortcutStateRef.current;
 
-      if (e.key === '?' && !isCompose && !preview) {
+      if (e.key === '?' && !isCompose && !preview && !cur.pendingPermanentDelete) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
 
+      if (isDrawer && e.key === 'Escape') {
+        e.preventDefault();
+        setMobileSidebarOpen(false);
+        return;
+      }
+
       // Disable list/thread shortcuts while any modal or overlay is active
-      if (isCompose || isHelp || preview) return;
+      if (isCompose || isHelp || preview || cur.pendingPermanentDelete) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
 
       if (e.key === 'c') {
         e.preventDefault();
-        setComposeInitialTo(undefined);
+        setComposeInit({ draftKey: 'new' });
         setComposeOpen(true);
         return;
       }
@@ -169,21 +270,24 @@ export function App() {
       <div className="h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
         <h1 className="text-lg font-semibold">Unable to connect to Quartz Mail</h1>
         <p className="text-sm text-[var(--fg-muted)] max-w-md">{app.error || 'Unknown error'}</p>
+        <p className="text-xs text-[var(--fg-subtle)]">Will automatically retry when back online.</p>
         <button
           type="button"
-          onClick={() => window.location.reload()}
-          className="px-4 py-2 rounded-lg bg-[var(--accent)] text-white text-sm font-medium cursor-pointer"
+          onClick={app.retryBootstrap}
+          className="px-4 py-2 rounded-lg bg-[var(--accent)] text-white text-sm font-medium cursor-pointer hover:brightness-110"
         >
-          Retry
+          Reconnect
         </button>
       </div>
     );
   }
 
   const nav = app.nav;
+  const activeMailbox = nav?.kind === 'mailbox' ? app.mailboxes.find((m) => m.id === nav.mailboxId) : undefined;
+  const currentRole = activeMailbox?.role ?? null;
   const activeNavTitle =
     nav?.kind === 'mailbox'
-      ? app.mailboxes.find((m) => m.id === nav.mailboxId)?.name ?? 'Mail'
+      ? activeMailbox?.name ?? 'Mail'
       : nav?.kind === 'starred'
         ? 'Starred'
         : nav?.kind === 'contact'
@@ -194,15 +298,23 @@ export function App() {
   const hasArchiveMailbox = app.mailboxes.some((m) => m.role === 'archive');
   const defaultComposeTo = nav?.kind === 'contact' ? nav.shorthand : undefined;
 
+  const handleToggleSidebar = () => {
+    if (window.innerWidth < 768) {
+      setMobileSidebarOpen((v) => !v);
+    } else {
+      setSidebarCollapsed((c) => !c);
+    }
+  };
+
   return (
     <div className="h-full flex flex-col bg-[var(--bg)] text-[var(--fg)]">
       {/* Top Bar */}
-      <header className="h-13 px-3 border-b border-[var(--border)] bg-[var(--bg)] flex items-center gap-3 shrink-0">
+      <header className="h-13 px-2.5 sm:px-3 border-b border-[var(--border)] bg-[var(--bg)] flex items-center gap-2 sm:gap-3 shrink-0">
         <button
           type="button"
-          onClick={() => setSidebarCollapsed((c) => !c)}
+          onClick={handleToggleSidebar}
           aria-label="Toggle sidebar"
-          className="p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          className="p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer shrink-0"
         >
           <Menu className="w-4 h-4" />
         </button>
@@ -210,18 +322,53 @@ export function App() {
         <button
           type="button"
           onClick={() => app.setActiveThreadId(null)}
-          className="flex items-center gap-2 font-semibold text-sm tracking-tight cursor-pointer"
+          className="flex items-center gap-2 font-semibold text-sm tracking-tight cursor-pointer shrink-0"
         >
           <span className="w-6 h-6 rounded-lg bg-[var(--accent)] text-white flex items-center justify-center text-xs font-bold">
             Q
           </span>
-          <span>Quartz Mail</span>
+          <span className="hidden sm:inline">Quartz Mail</span>
         </button>
 
-        <div className="ml-auto flex items-center gap-1.5">
+        {/* Search bar */}
+        <div className="flex-1 max-w-md mx-1 sm:ml-4 relative">
+          <Search className="w-3.5 h-3.5 text-[var(--fg-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            value={searchInput}
+            onChange={(e) => handleSearchChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                handleClearSearch();
+                searchInputRef.current?.blur();
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+                app.runSearch(searchInput);
+              }
+            }}
+            placeholder="Search mail (/)"
+            aria-label="Search mail"
+            className="w-full h-8.5 pl-8 pr-8 rounded-full border border-[var(--border)] bg-[var(--surface)] text-sm text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none focus:border-[var(--accent)] transition-colors"
+          />
+          {searchInput && (
+            <button
+              type="button"
+              onClick={handleClearSearch}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-full text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="ml-auto flex items-center gap-1 sm:gap-1.5 shrink-0">
           <span
             title={`Live sync: ${app.sseStatus}`}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs text-[var(--fg-muted)]"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs text-[var(--fg-muted)]"
           >
             <span
               className={`w-2 h-2 rounded-full ${
@@ -232,7 +379,7 @@ export function App() {
                     : 'bg-slate-400'
               }`}
             />
-            <span className="hidden sm:inline">{app.sseStatus === 'connected' ? 'Live' : app.sseStatus}</span>
+            <span className="hidden lg:inline">{app.sseStatus === 'connected' ? 'Live' : app.sseStatus}</span>
           </span>
 
           <button
@@ -240,7 +387,7 @@ export function App() {
             onClick={() => setShortcutsOpen(true)}
             title="Keyboard shortcuts (?)"
             aria-label="Keyboard shortcuts"
-            className="p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            className="hidden sm:inline-flex p-2 rounded-lg text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
           >
             <Keyboard className="w-4 h-4" />
           </button>
@@ -256,9 +403,12 @@ export function App() {
           config={app.config}
           nav={app.nav}
           collapsed={sidebarCollapsed}
+          mobileOpen={mobileSidebarOpen}
+          unreadCountByContact={app.unreadCountByContact}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
           onNavigate={app.navigateTo}
           onCompose={(to) => {
-            setComposeInitialTo(to ?? defaultComposeTo);
+            setComposeInit({ to: to ?? defaultComposeTo, draftKey: 'new' });
             setComposeOpen(true);
           }}
         />
@@ -267,6 +417,7 @@ export function App() {
           {app.activeThreadId ? (
             <ThreadView
               threadId={app.activeThreadId}
+              currentRole={currentRole}
               emails={app.conversation}
               loading={app.conversationLoading}
               config={app.config}
@@ -289,6 +440,7 @@ export function App() {
                 }
               }}
               onArchive={() => app.archiveThreads([app.activeThreadId!])}
+              onMoveToInbox={() => app.moveThreadsToInbox([app.activeThreadId!])}
               onTrash={() => app.trashThreads([app.activeThreadId!])}
               onMarkUnread={() => {
                 const tid = app.activeThreadId!;
@@ -299,15 +451,20 @@ export function App() {
               onExpandOrCollapseAll={app.expandOrCollapseAll}
               onToggleStarMessage={app.toggleStarMessage}
               onLoadFullBody={app.loadFullMessageBody}
+              onEditDraft={handleEditDraft}
               onSend={app.handleSendEmail}
               onPreviewAttachment={setPreviewAttachment}
+              onNotify={(msg) => app.showToast(msg)}
             />
           ) : (
             <ThreadList
               title={activeNavTitle}
+              currentRole={currentRole}
+              searchQuery={app.searchQuery}
               threads={app.threads}
               total={app.threadsTotal}
               loading={app.threadsLoading}
+              loadingMore={app.loadingMore}
               config={app.config}
               selectedIds={app.selectedThreadIds}
               focusedIndex={app.focusedIndex}
@@ -319,11 +476,13 @@ export function App() {
               onOpenThread={app.openThread}
               onToggleStar={app.toggleStarThread}
               onArchive={app.archiveThreads}
+              onMoveToInbox={app.moveThreadsToInbox}
               onTrash={app.trashThreads}
               onMarkRead={app.mutateThreadsRead}
               onToggleUnreadFilter={app.toggleUnreadFilter}
               onToggleAttachmentsFilter={app.toggleAttachmentsFilter}
               onRefresh={app.manualRefresh}
+              onLoadMore={app.loadMoreThreads}
             />
           )}
         </main>
@@ -334,7 +493,14 @@ export function App() {
         <Suspense fallback={null}>
           <ComposeModal
             open={composeOpen}
-            initialTo={composeInitialTo}
+            initialTo={composeInit.to}
+            initialCc={composeInit.cc}
+            initialSubject={composeInit.subject}
+            initialBody={composeInit.body}
+            initialAttachments={composeInit.attachments}
+            replaceDraftId={composeInit.replaceDraftId}
+            draftKey={composeInit.draftKey}
+            skipRestoreDraft={composeInit.skipRestoreDraft}
             config={app.config}
             client={app.client}
             knownContacts={knownContacts}
@@ -362,13 +528,58 @@ export function App() {
         </Suspense>
       )}
 
-      {/* Toast Notification */}
+      {/* Native <dialog> Permanent Delete Confirmation */}
+      <dialog
+        ref={confirmDeleteDialogRef}
+        aria-labelledby="confirm-delete-title"
+        onClose={() => {
+          if (confirmDeleteDialogRef.current) confirmDeleteDialogRef.current.returnValue = '';
+          app.cancelPermanentDelete();
+        }}
+        className="m-auto w-[min(400px,90vw)] rounded-2xl border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] p-5 shadow-2xl"
+      >
+        <h2 id="confirm-delete-title" className="text-base font-semibold">
+          Delete permanently?
+        </h2>
+        <p className="mt-2 text-sm text-[var(--fg-muted)]">
+          {app.pendingPermanentDelete && app.pendingPermanentDelete.length > 1
+            ? `These ${app.pendingPermanentDelete.length} conversations will be permanently deleted and cannot be recovered.`
+            : 'This conversation will be permanently deleted and cannot be recovered.'}
+        </p>
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={app.cancelPermanentDelete}
+            className="px-3.5 py-1.5 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={app.confirmPermanentDelete}
+            className="px-3.5 py-1.5 rounded-lg bg-[var(--danger)] text-white text-sm font-medium hover:brightness-110 cursor-pointer"
+          >
+            Delete forever
+          </button>
+        </div>
+      </dialog>
+
+      {/* Actionable Toast Notification */}
       {app.toast && (
         <div
           role="status"
-          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 text-sm shadow-lg"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 text-sm shadow-lg flex items-center gap-3"
         >
-          {app.toast}
+          <span>{app.toast.message}</span>
+          {app.toast.action && (
+            <button
+              type="button"
+              onClick={app.toast.action.onClick}
+              className="font-semibold text-blue-400 dark:text-blue-600 hover:underline cursor-pointer"
+            >
+              {app.toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -7,10 +7,11 @@ interface ShortcutHelpProps {
 }
 
 const SHORTCUTS = [
+  { keys: '/', desc: 'Search messages' },
   { keys: 'c', desc: 'Compose new message' },
   { keys: 'j / k', desc: 'Move selection down / up' },
   { keys: 'Enter / o', desc: 'Open focused conversation' },
-  { keys: 'Esc', desc: 'Back to conversation list' },
+  { keys: 'Esc', desc: 'Back to list / clear search' },
   { keys: 'r', desc: 'Reply to open conversation' },
   { keys: 'e', desc: 'Archive conversation' },
   { keys: '#', desc: 'Move to Trash / Delete' },
