@@ -1,17 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ClientConfig } from '../src/shared/config-types.js';
-import type { EmailFull, EmailMetadata, Thread } from '../src/shared/jmap-types.js';
+import type { EmailFull, EmailMetadata, Mailbox, Thread } from '../src/shared/jmap-types.js';
+import { applyMailboxDelta, type JmapClient } from '../src/client/jmap/client.js';
 import {
   buildDraftAndSubmissionCalls,
   buildForwardContent,
   buildThreadingHeaders,
   computeReplyRecipients,
+  renderMarkdownToEmailHtml,
   stripAngleBrackets,
   stripHtmlToText,
 } from '../src/client/jmap/compose.js';
-import { buildThreadSummary, type LightweightMember } from '../src/client/jmap/queries.js';
+import { buildThreadSummary, fetchThreadList, type LightweightMember } from '../src/client/jmap/queries.js';
 import { expandRecipientToken, parseRecipientList, resolveDisplayContact } from '../src/client/utils/contacts.js';
 import { cleanPreviewSnippet } from '../src/client/utils/format.js';
+import { LruCache } from '../src/client/utils/lru.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../src/client/utils/quotes.js';
 
 const TEST_CONFIG: ClientConfig = {
@@ -230,5 +233,111 @@ describe('Conservative quoted-text splitting', () => {
     expect(cleanPreviewSnippet('## Done — **Bottom line:** renamed `~/quartz` |---|---| ok')).toBe(
       'Done — Bottom line: renamed ~/quartz ok',
     );
+  });
+});
+
+describe('Wave 2 performance & delta sync helpers', () => {
+  it('LruCache evicts least-recently-used entry and refreshes recency on get()', () => {
+    const cache = new LruCache<string, number>(2);
+    cache.set('a', 1);
+    cache.set('b', 2);
+    expect(cache.get('a')).toBe(1); // 'a' becomes MRU, 'b' is LRU
+    cache.set('c', 3); // evicts 'b'
+    expect(cache.has('b')).toBe(false);
+    expect(cache.get('a')).toBe(1);
+    expect(cache.get('c')).toBe(3);
+    expect(cache.size).toBe(2);
+  });
+
+  it('applyMailboxDelta applies created, updated, and destroyed mailboxes in role order', () => {
+    const mk = (id: string, name: string, role: string | null, unread = 0): Mailbox => ({
+      id,
+      name,
+      parentId: null,
+      role,
+      sortOrder: 0,
+      totalEmails: 10,
+      unreadEmails: unread,
+      totalThreads: 5,
+      unreadThreads: unread,
+    });
+    const initial = [mk('m1', 'Inbox', 'inbox', 1), mk('m2', 'OldFolder', null, 0)];
+    const next = applyMailboxDelta(initial, {
+      created: [mk('m3', 'Sent', 'sent', 0)],
+      updated: [mk('m1', 'Inbox', 'inbox', 4)],
+      destroyed: ['m2'],
+    });
+    expect(next.map((m) => [m.id, m.unreadEmails])).toEqual([
+      ['m1', 4],
+      ['m3', 0],
+    ]);
+  });
+
+  it('renders markdown dynamically with marked in renderMarkdownToEmailHtml', async () => {
+    const html = await renderMarkdownToEmailHtml('**Bold** and `code`');
+    expect(html).toContain('<strong>Bold</strong>');
+    expect(html).toContain('<code>code</code>');
+  });
+
+  it('batches missing thread member chunks into a single JMAP call', async () => {
+    const calls: [string, Record<string, unknown>, string][][] = [];
+    const mockClient = {
+      accountId: 'acc1',
+      maxObjectsInGet: 2,
+      call: vi.fn(async (methodCalls: [string, Record<string, unknown>, string][]) => {
+        calls.push(methodCalls);
+        if (calls.length === 1) {
+          return {
+            sessionState: 's1',
+            methodResponses: [
+              ['Email/query', { ids: ['e1'], total: 1, queryState: 'qs1' }, 'q'],
+              [
+                'Email/get',
+                {
+                  state: 'es1',
+                  list: [
+                    {
+                      id: 'e1',
+                      threadId: 't1',
+                      mailboxIds: { mb1: true },
+                      keywords: {},
+                      receivedAt: '2026-12-25T10:00:00Z',
+                      preview: 'hi',
+                      hasAttachment: false,
+                    },
+                  ],
+                },
+                'e',
+              ],
+              ['Thread/get', { list: [{ id: 't1', emailIds: ['e1', 'e2', 'e3', 'e4', 'e5', 'e6'] }] }, 't'],
+            ],
+          };
+        }
+        return {
+          sessionState: 's1',
+          methodResponses: methodCalls.map(([, args, tag]) => [
+            'Email/get',
+            {
+              list: (args.ids as string[]).map((id) => ({
+                id,
+                threadId: 't1',
+                mailboxIds: { mb1: true },
+                keywords: { $seen: true },
+                hasAttachment: false,
+              })),
+            },
+            tag,
+          ]),
+        };
+      }),
+    } as unknown as JmapClient;
+
+    const cache = new LruCache<string, LightweightMember>(100);
+    const res = await fetchThreadList(mockClient, { mailboxId: 'mb1' }, [], cache, 50, 0);
+    expect(calls).toHaveLength(2);
+    // 5 missing members with chunkSize=2 -> 3 Email/get subcalls in a SINGLE batch
+    expect(calls[1]).toHaveLength(3);
+    expect(res.emailState).toBe('es1');
+    expect(res.threads[0]?.visibleEmailCount).toBe(6);
   });
 });

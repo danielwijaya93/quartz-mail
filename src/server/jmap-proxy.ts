@@ -1,19 +1,54 @@
 import { Hono } from 'hono';
 import type { BootstrapResponse, JmapSession } from '../shared/config-types.js';
+import { INLINE_MIME_ALLOWLIST, normalizeMimeType } from '../shared/mime.js';
 import type { ServerConfig } from './config.js';
 import { getUpstreamAuthHeader } from './auth.js';
 
 const MAX_REDIRECTS = 5;
+const MAX_API_REQUEST_BYTES = 10 * 1024 * 1024;
 const SAFE_ID_RE = /^[A-Za-z0-9._:@-]+$/;
 
-const INLINE_MIME_ALLOWLIST = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-  'application/pdf',
-  'text/plain',
-]);
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Request body exceeds max size (${maxBytes} bytes)`);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+export async function readBoundedBody(req: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+  const clHeader = req.headers.get('content-length');
+  if (clHeader) {
+    const parsed = Number.parseInt(clHeader, 10);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!req.body) return new Uint8Array(new ArrayBuffer(0));
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
 
 interface UpstreamSessionCache {
   raw: JmapSession;
@@ -76,7 +111,7 @@ export function rewriteSessionForClient(session: JmapSession, basePath: string):
 }
 
 export function getSafeContentDisposition(mimeType: string, filename: string, forceDownload: boolean): string {
-  const normalizedMime = (mimeType.split(';')[0] ?? '').trim().toLowerCase();
+  const normalizedMime = normalizeMimeType(mimeType);
   const safeName = filename.replace(/["\\\r\n]/g, '_').slice(0, 200) || 'attachment';
   const encoded = encodeURIComponent(safeName);
   const mode = !forceDownload && INLINE_MIME_ALLOWLIST.has(normalizedMime) ? 'inline' : 'attachment';
@@ -135,6 +170,13 @@ export function limitUploadStream(
 export function createJmapProxyRoutes(config: ServerConfig): Hono {
   const app = new Hono();
   let sessionCache: UpstreamSessionCache | null = null;
+  let inFlightSession: Promise<JmapSession> | null = null;
+
+  function invalidateSessionCacheOnError(status: number): void {
+    if (status === 401 || status >= 500) {
+      sessionCache = null;
+    }
+  }
 
   async function getUpstreamSession(authHeader: string, forceRefresh = false): Promise<JmapSession> {
     const now = Date.now();
@@ -142,26 +184,42 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       return sessionCache.raw;
     }
 
-    const res = await fetchWithManualRedirects(
-      `${config.stalwartInternalUrl}/.well-known/jmap`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: authHeader,
-          Accept: 'application/json',
-        },
-      },
-      config.stalwartInternalUrl,
-    );
-
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`JMAP session discovery failed (${res.status}): ${body.slice(0, 200)}`);
+    if (!forceRefresh && inFlightSession) {
+      return inFlightSession;
     }
 
-    const data = (await res.json()) as JmapSession;
-    sessionCache = { raw: data, fetchedAt: now };
-    return data;
+    const fetchPromise = (async () => {
+      const res = await fetchWithManualRedirects(
+        `${config.stalwartInternalUrl}/.well-known/jmap`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+          },
+        },
+        config.stalwartInternalUrl,
+      );
+
+      if (!res.ok) {
+        invalidateSessionCacheOnError(res.status);
+        const body = await res.text().catch(() => '');
+        throw new Error(`JMAP session discovery failed (${res.status}): ${body.slice(0, 200)}`);
+      }
+
+      const data = (await res.json()) as JmapSession;
+      sessionCache = { raw: data, fetchedAt: Date.now() };
+      return data;
+    })();
+
+    inFlightSession = fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      if (inFlightSession === fetchPromise) {
+        inFlightSession = null;
+      }
+    }
   }
 
   // Combined bootstrap endpoint: UI config + rewritten JMAP session in one roundtrip
@@ -185,13 +243,13 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
     }
   });
 
-  // JMAP API proxy (never auto-retries mutating calls)
+  // JMAP API proxy (never auto-retries mutating calls; streams response body)
   app.post('/jmap/api', async (c) => {
     try {
+      const rawBody = await readBoundedBody(c.req.raw, MAX_API_REQUEST_BYTES);
       const authHeader = getUpstreamAuthHeader(c, config);
       const session = await getUpstreamSession(authHeader);
       const upstreamUrl = rewriteUpstreamToInternal(session.apiUrl, config.stalwartInternalUrl);
-      const rawBody = await c.req.text();
 
       const res = await fetch(upstreamUrl, {
         method: 'POST',
@@ -204,8 +262,8 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
         signal: c.req.raw.signal,
       });
 
-      const responseText = await res.text();
-      return new Response(responseText, {
+      invalidateSessionCacheOnError(res.status);
+      return new Response(res.body, {
         status: res.status,
         headers: {
           'Content-Type': res.headers.get('content-type') || 'application/json',
@@ -213,6 +271,9 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
         },
       });
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: err.message }, 413);
+      }
       const message = err instanceof Error ? err.message : 'JMAP API request failed';
       return c.json({ error: message }, 502);
     }
@@ -256,8 +317,8 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
         signal: c.req.raw.signal,
       });
 
-      const text = await res.text();
-      return new Response(text, {
+      invalidateSessionCacheOnError(res.status);
+      return new Response(res.body, {
         status: res.status,
         headers: {
           'Content-Type': res.headers.get('content-type') || 'application/json',
@@ -304,6 +365,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       );
 
       if (!res.ok) {
+        invalidateSessionCacheOnError(res.status);
         return c.json({ error: `Download failed (${res.status})` }, res.status as 404);
       }
 
@@ -353,12 +415,19 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       });
 
       if (!res.ok || !res.body) {
+        invalidateSessionCacheOnError(res.status);
         c.req.raw.signal.removeEventListener('abort', onClientAbort);
         return c.json({ error: `SSE upstream error (${res.status})` }, 502);
       }
 
       const reader = res.body.getReader();
       const encoder = new TextEncoder();
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        c.req.raw.signal.removeEventListener('abort', onClientAbort);
+      };
       const stream = new ReadableStream({
         start(controller) {
           // Flush an immediate SSE comment so EventSource.onopen fires right away instead of waiting for ping=30
@@ -368,15 +437,18 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
           try {
             const { done, value } = await reader.read();
             if (done) {
+              cleanup();
               controller.close();
               return;
             }
             controller.enqueue(value);
           } catch {
+            cleanup();
             controller.close();
           }
         },
         cancel() {
+          cleanup();
           abortController.abort();
           reader.cancel().catch(() => {});
         },

@@ -8,6 +8,89 @@ import {
   type Mailbox,
 } from '../../shared/jmap-types.js';
 
+const DEFAULT_CALL_TIMEOUT_MS = 20_000;
+
+export type MailboxChangesResult =
+  | { cannotCalculateChanges: true }
+  | {
+      cannotCalculateChanges: false;
+      newState: string;
+      hasMoreChanges: boolean;
+      created: Mailbox[];
+      updated: Mailbox[];
+      destroyed: string[];
+    };
+
+export type EmailChangesResult =
+  | { cannotCalculateChanges: true }
+  | {
+      cannotCalculateChanges: false;
+      newState: string;
+      hasMoreChanges: boolean;
+      created: string[];
+      updated: string[];
+      destroyed: string[];
+    };
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === 'AbortError' || err.name === 'TimeoutError'
+    : err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+}
+
+export { isAbortError };
+
+function combineSignalWithTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`JMAP request timed out after ${timeoutMs}ms`, 'TimeoutError'));
+  }, timeoutMs);
+
+  const onCallerAbort = () => {
+    controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
+export function applyMailboxDelta(
+  current: Mailbox[],
+  delta: { created: Mailbox[]; updated: Mailbox[]; destroyed: string[] },
+): Mailbox[] {
+  const destroyedSet = new Set(delta.destroyed);
+  const byId = new Map<string, Mailbox>();
+  for (const mb of current) {
+    if (!destroyedSet.has(mb.id)) {
+      byId.set(mb.id, mb);
+    }
+  }
+  for (const mb of delta.created) {
+    byId.set(mb.id, mb);
+  }
+  for (const mb of delta.updated) {
+    byId.set(mb.id, mb);
+  }
+  return sortMailboxes([...byId.values()]);
+}
+
 export class JmapError extends Error {
   constructor(
     message: string,
@@ -41,15 +124,24 @@ export class JmapClient {
   async call(
     methodCalls: [string, Record<string, unknown>, string][],
     using: string[] = [JMAP_CORE, JMAP_MAIL],
+    signal?: AbortSignal,
+    timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
   ): Promise<JmapResponse> {
-    const res = await fetch(this.session.apiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({ using, methodCalls }),
-    });
+    const { signal: effectiveSignal, cleanup } = combineSignalWithTimeout(signal, timeoutMs);
+    let res: Response;
+    try {
+      res = await fetch(this.session.apiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ using, methodCalls }),
+        signal: effectiveSignal,
+      });
+    } finally {
+      cleanup();
+    }
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -69,7 +161,21 @@ export class JmapClient {
     return data;
   }
 
-  async fetchMailboxesAndIdentities(): Promise<{
+  async fetchMailboxes(signal?: AbortSignal): Promise<{
+    mailboxes: Mailbox[];
+    mailboxState: string;
+  }> {
+    const res = await this.call([['Mailbox/get', { accountId: this.accountId }, 'mb']], [JMAP_CORE, JMAP_MAIL], signal);
+    const mbResp = res.methodResponses.find((r) => r[2] === 'mb')?.[1] as
+      | { list?: Mailbox[]; state?: string }
+      | undefined;
+    return {
+      mailboxes: sortMailboxes(mbResp?.list ?? []),
+      mailboxState: mbResp?.state ?? '',
+    };
+  }
+
+  async fetchMailboxesAndIdentities(signal?: AbortSignal): Promise<{
     mailboxes: Mailbox[];
     mailboxState: string;
     identities: Identity[];
@@ -80,6 +186,7 @@ export class JmapClient {
         ['Identity/get', { accountId: this.accountId }, 'id'],
       ],
       [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION],
+      signal,
     );
 
     const mbResp = res.methodResponses.find((r) => r[2] === 'mb')?.[1] as
@@ -92,6 +199,90 @@ export class JmapClient {
       mailboxState: mbResp?.state ?? '',
       identities: idResp?.list ?? [],
     };
+  }
+
+  async fetchMailboxChanges(sinceState: string, signal?: AbortSignal): Promise<MailboxChangesResult> {
+    if (!sinceState) return { cannotCalculateChanges: true };
+    try {
+      const res = await this.call(
+        [
+          ['Mailbox/changes', { accountId: this.accountId, sinceState }, 'mc'],
+          [
+            'Mailbox/get',
+            {
+              accountId: this.accountId,
+              '#ids': { resultOf: 'mc', name: 'Mailbox/changes', path: '/created' },
+            },
+            'mcreate',
+          ],
+          [
+            'Mailbox/get',
+            {
+              accountId: this.accountId,
+              '#ids': { resultOf: 'mc', name: 'Mailbox/changes', path: '/updated' },
+            },
+            'mupdate',
+          ],
+        ],
+        [JMAP_CORE, JMAP_MAIL],
+        signal,
+      );
+
+      const mc = res.methodResponses.find((r) => r[2] === 'mc')?.[1] as
+        | { newState?: string; hasMoreChanges?: boolean; destroyed?: string[] }
+        | undefined;
+      const created =
+        (res.methodResponses.find((r) => r[2] === 'mcreate')?.[1] as { list?: Mailbox[] } | undefined)?.list ?? [];
+      const updated =
+        (res.methodResponses.find((r) => r[2] === 'mupdate')?.[1] as { list?: Mailbox[] } | undefined)?.list ?? [];
+
+      return {
+        cannotCalculateChanges: false,
+        newState: mc?.newState ?? sinceState,
+        hasMoreChanges: Boolean(mc?.hasMoreChanges),
+        created,
+        updated,
+        destroyed: mc?.destroyed ?? [],
+      };
+    } catch (err) {
+      if (err instanceof JmapError && err.type === 'cannotCalculateChanges') {
+        return { cannotCalculateChanges: true };
+      }
+      throw err;
+    }
+  }
+
+  async fetchEmailChanges(sinceState: string, signal?: AbortSignal): Promise<EmailChangesResult> {
+    if (!sinceState) return { cannotCalculateChanges: true };
+    try {
+      const res = await this.call(
+        [['Email/changes', { accountId: this.accountId, sinceState, maxChanges: 100 }, 'ec']],
+        [JMAP_CORE, JMAP_MAIL],
+        signal,
+      );
+      const ec = res.methodResponses.find((r) => r[2] === 'ec')?.[1] as
+        | {
+            newState?: string;
+            hasMoreChanges?: boolean;
+            created?: string[];
+            updated?: string[];
+            destroyed?: string[];
+          }
+        | undefined;
+      return {
+        cannotCalculateChanges: false,
+        newState: ec?.newState ?? sinceState,
+        hasMoreChanges: Boolean(ec?.hasMoreChanges),
+        created: ec?.created ?? [],
+        updated: ec?.updated ?? [],
+        destroyed: ec?.destroyed ?? [],
+      };
+    } catch (err) {
+      if (err instanceof JmapError && err.type === 'cannotCalculateChanges') {
+        return { cannotCalculateChanges: true };
+      }
+      throw err;
+    }
   }
 
   async updateEmails(update: Record<string, Record<string, unknown>>, destroy?: string[]): Promise<void> {

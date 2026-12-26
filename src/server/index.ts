@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
@@ -53,17 +53,31 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
 
   subApp.get('/healthz', (c) => c.json({ ok: true }));
 
+  // Pre-decode embedded base64 assets once at startup
+  const decodedEmbedded = embeddedAssets
+    ? new Map<string, { contentType: string; bytes: Uint8Array<ArrayBuffer> }>(
+        Object.entries(embeddedAssets).map(([k, v]) => {
+          const decoded = Buffer.from(v.base64, 'base64');
+          const bytes = new Uint8Array(new ArrayBuffer(decoded.byteLength));
+          bytes.set(decoded);
+          return [k, { contentType: v.contentType, bytes }];
+        }),
+      )
+    : null;
+  const clientRootDir = resolve(config.clientDistDir);
+  const indexHtmlPath = join(clientRootDir, 'index.html');
+
   // Serve SPA static assets (embedded in standalone binary, or from dist/client on disk)
-  subApp.get('*', (c) => {
+  subApp.get('*', async (c) => {
     const reqPath = c.req.path;
     const relPath = basePath && reqPath.startsWith(basePath) ? reqPath.slice(basePath.length) : reqPath;
     const cleanRel = relPath.replace(/^\/+/, '');
 
-    if (embeddedAssets) {
-      const asset = cleanRel ? embeddedAssets[cleanRel] : undefined;
+    if (decodedEmbedded) {
+      const asset = cleanRel ? decodedEmbedded.get(cleanRel) : undefined;
       if (asset) {
         const isHashed = cleanRel.startsWith('assets/');
-        return new Response(Buffer.from(asset.base64, 'base64'), {
+        return new Response(asset.bytes, {
           status: 200,
           headers: {
             'Content-Type': asset.contentType,
@@ -71,9 +85,9 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
           },
         });
       }
-      const indexAsset = embeddedAssets['index.html'];
+      const indexAsset = decodedEmbedded.get('index.html');
       if (indexAsset) {
-        return new Response(Buffer.from(indexAsset.base64, 'base64'), {
+        return new Response(indexAsset.bytes, {
           status: 200,
           headers: {
             'Content-Type': indexAsset.contentType,
@@ -84,34 +98,41 @@ export function createApp(config: ServerConfig, embeddedAssets?: EmbeddedAssetMa
     }
 
     if (cleanRel) {
-      const rootDir = resolve(config.clientDistDir);
-      const candidate = resolve(rootDir, cleanRel);
-      const withinRoot = candidate === rootDir || candidate.startsWith(rootDir + '/');
-      if (withinRoot && existsSync(candidate) && statSync(candidate).isFile()) {
-        const ext = extname(candidate).toLowerCase();
-        const isHashedAsset = cleanRel.startsWith('assets/');
-        return new Response(readFileSync(candidate), {
-          status: 200,
-          headers: {
-            'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
-            'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
-          },
-        });
+      const candidate = resolve(clientRootDir, cleanRel);
+      const withinRoot = candidate === clientRootDir || candidate.startsWith(clientRootDir + '/');
+      if (withinRoot) {
+        try {
+          const st = await stat(candidate);
+          if (st.isFile()) {
+            const ext = extname(candidate).toLowerCase();
+            const isHashedAsset = cleanRel.startsWith('assets/');
+            const data = await readFile(candidate);
+            return new Response(data, {
+              status: 200,
+              headers: {
+                'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
+                'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+              },
+            });
+          }
+        } catch {
+          // Fall through to index.html SPA route
+        }
       }
     }
 
-    const indexPath = join(config.clientDistDir, 'index.html');
-    if (existsSync(indexPath)) {
-      return new Response(readFileSync(indexPath, 'utf8'), {
+    try {
+      const html = await readFile(indexHtmlPath, 'utf8');
+      return new Response(html, {
         status: 200,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-cache',
         },
       });
+    } catch {
+      return c.text('Quartz Mail frontend not built yet. Run `npm run build` or `npm run dev`.', 503);
     }
-
-    return c.text('Quartz Mail frontend not built yet. Run `npm run build` or `npm run dev`.', 503);
   });
 
   if (basePath) {

@@ -1,4 +1,3 @@
-import { marked } from 'marked';
 import {
   JMAP_CORE,
   JMAP_MAIL,
@@ -173,7 +172,16 @@ export function buildForwardContent(email: EmailFull): {
   return { subject, body, attachments };
 }
 
-export function renderMarkdownToEmailHtml(markdown: string): string {
+function escapeBasicHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\n/g, '<br/>');
+}
+
+export async function renderMarkdownToEmailHtml(markdown: string): Promise<string> {
+  const { marked } = await import('marked');
   const html = marked.parse(markdown, { async: false, gfm: true, breaks: true }) as string;
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${html}</div>`;
 }
@@ -185,9 +193,12 @@ export function buildDraftAndSubmissionCalls(
   draftsMailboxId: string,
   sentMailboxId: string,
   payload: ComposePayload,
+  renderedHtml?: string,
 ): [string, Record<string, unknown>, string][] {
   const textBody = payload.markdownBody;
-  const htmlBody = renderMarkdownToEmailHtml(payload.markdownBody);
+  const htmlBody =
+    renderedHtml ??
+    `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${escapeBasicHtml(payload.markdownBody)}</div>`;
   const threading = buildThreadingHeaders(payload.replyToEmail);
 
   const emailCreate: Record<string, unknown> = {
@@ -275,6 +286,7 @@ export async function sendEmail(
     throw new JmapError('No JMAP sending identity found for this account');
   }
 
+  const htmlBody = await renderMarkdownToEmailHtml(payload.markdownBody);
   const calls = buildDraftAndSubmissionCalls(
     client.accountId,
     { name: identity.name || undefined, email: identity.email },
@@ -282,6 +294,7 @@ export async function sendEmail(
     draftsId,
     sentId,
     payload,
+    htmlBody,
   );
 
   const res = await client.call(calls, [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION]);

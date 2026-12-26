@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isSameOriginRequest } from '../src/server/auth.js';
+import { getUpstreamAuthHeader, isSameOriginRequest } from '../src/server/auth.js';
+import type { ServerConfig } from '../src/server/config.js';
 import {
   expandUrlTemplate,
   getSafeContentDisposition,
   isValidPathToken,
+  readBoundedBody,
   rewriteSessionForClient,
   rewriteUpstreamToInternal,
 } from '../src/server/jmap-proxy.js';
@@ -96,5 +98,29 @@ describe('BFF JMAP proxy security & URL rewriting', () => {
       },
     });
     expect(isSameOriginRequest(good)).toBe(true);
+  });
+
+  it('enforces bounded request body cap on readBoundedBody and memoizes upstream auth header', async () => {
+    const smallReq = new Request('http://127.0.0.1/api/jmap/api', {
+      method: 'POST',
+      body: '{"ok":true}',
+    });
+    const bytes = await readBoundedBody(smallReq, 1024);
+    expect(new TextDecoder().decode(bytes)).toBe('{"ok":true}');
+
+    const bigReq = new Request('http://127.0.0.1/api/jmap/api', {
+      method: 'POST',
+      body: 'x'.repeat(200),
+    });
+    await expect(readBoundedBody(bigReq, 100)).rejects.toThrow(/exceeds max size/);
+
+    const cfg = {
+      jmapUsername: 'alice@example.com',
+      jmapPassword: 'secret',
+    } as ServerConfig;
+    const h1 = getUpstreamAuthHeader({} as never, cfg);
+    const h2 = getUpstreamAuthHeader({} as never, cfg);
+    expect(h1).toBe(h2);
+    expect(h1).toBe(`Basic ${Buffer.from('alice@example.com:secret').toString('base64')}`);
   });
 });

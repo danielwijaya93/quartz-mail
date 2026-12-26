@@ -1,6 +1,8 @@
 import type { Context, MiddlewareHandler } from 'hono';
 import type { ServerConfig } from './config.js';
 
+const authHeaderCache = new WeakMap<ServerConfig, { key: string; header: string }>();
+
 /**
  * Single auth seam for upstream JMAP calls.
  * The BFF acts on upstream JMAP as the single configured mailbox account.
@@ -9,8 +11,15 @@ import type { ServerConfig } from './config.js';
  * `config.allowedTailnetUsers` is non-empty.
  */
 export function getUpstreamAuthHeader(_c: Context, config: ServerConfig): string {
-  const encoded = Buffer.from(`${config.jmapUsername}:${config.jmapPassword}`, 'utf8').toString('base64');
-  return `Basic ${encoded}`;
+  const key = `${config.jmapUsername}:${config.jmapPassword}`;
+  const cached = authHeaderCache.get(config);
+  if (cached && cached.key === key) {
+    return cached.header;
+  }
+  const encoded = Buffer.from(key, 'utf8').toString('base64');
+  const header = `Basic ${encoded}`;
+  authHeaderCache.set(config, { key, header });
+  return header;
 }
 
 export function getTailnetUserLogin(req: Request, config: ServerConfig): string | null {

@@ -8,6 +8,14 @@ import type {
 } from '../../shared/jmap-types.js';
 import type { JmapClient } from './client.js';
 
+export interface CacheStore<K, V> {
+  has(key: K): boolean;
+  get(key: K): V | undefined;
+  set(key: K, value: V): unknown;
+  delete(key: K): boolean;
+  clear(): void;
+}
+
 export interface LightweightMember {
   id: string;
   threadId: string;
@@ -29,6 +37,7 @@ export interface ThreadListResult {
   threads: ThreadSummary[];
   total: number;
   queryState: string;
+  emailState: string;
 }
 
 const LIST_EMAIL_PROPS = [
@@ -99,7 +108,7 @@ export function buildJmapFilter(filter: ThreadListFilter, excludedMailboxIds: st
 export function buildThreadSummary(
   rep: EmailMetadata,
   thread: Thread | undefined,
-  memberById: Map<string, LightweightMember>,
+  memberById: Pick<CacheStore<string, LightweightMember>, 'get'>,
   excludedMailboxIds: Set<string>,
 ): ThreadSummary {
   const allIds = thread?.emailIds ?? [rep.id];
@@ -168,9 +177,10 @@ export async function fetchThreadList(
   client: JmapClient,
   filter: ThreadListFilter,
   mailboxes: Mailbox[],
-  memberCache: Map<string, LightweightMember>,
+  memberCache: CacheStore<string, LightweightMember>,
   limit = 50,
   position = 0,
+  signal?: AbortSignal,
 ): Promise<ThreadListResult> {
   const trashId = mailboxes.find((m) => m.role === 'trash')?.id;
   const junkId = mailboxes.find((m) => m.role === 'junk')?.id;
@@ -183,43 +193,49 @@ export async function fetchThreadList(
   const jmapFilter = buildJmapFilter(filter, excludedIds);
 
   // Roundtrip 1: Email/query -> Email/get (50 reps) -> Thread/get (50 threads)
-  const res = await client.call([
+  const res = await client.call(
     [
-      'Email/query',
-      {
-        accountId: client.accountId,
-        filter: jmapFilter,
-        sort: [{ property: 'receivedAt', isAscending: false }],
-        collapseThreads: true,
-        position,
-        limit,
-        calculateTotal: true,
-      },
-      'q',
+      [
+        'Email/query',
+        {
+          accountId: client.accountId,
+          filter: jmapFilter,
+          sort: [{ property: 'receivedAt', isAscending: false }],
+          collapseThreads: true,
+          position,
+          limit,
+          calculateTotal: true,
+        },
+        'q',
+      ],
+      [
+        'Email/get',
+        {
+          accountId: client.accountId,
+          '#ids': { resultOf: 'q', name: 'Email/query', path: '/ids' },
+          properties: LIST_EMAIL_PROPS,
+        },
+        'e',
+      ],
+      [
+        'Thread/get',
+        {
+          accountId: client.accountId,
+          '#ids': { resultOf: 'e', name: 'Email/get', path: '/list/*/threadId' },
+        },
+        't',
+      ],
     ],
-    [
-      'Email/get',
-      {
-        accountId: client.accountId,
-        '#ids': { resultOf: 'q', name: 'Email/query', path: '/ids' },
-        properties: LIST_EMAIL_PROPS,
-      },
-      'e',
-    ],
-    [
-      'Thread/get',
-      {
-        accountId: client.accountId,
-        '#ids': { resultOf: 'e', name: 'Email/get', path: '/list/*/threadId' },
-      },
-      't',
-    ],
-  ]);
+    undefined,
+    signal,
+  );
 
   const qResp = res.methodResponses.find((r) => r[2] === 'q')?.[1] as
     | { ids?: string[]; total?: number; queryState?: string }
     | undefined;
-  const eResp = res.methodResponses.find((r) => r[2] === 'e')?.[1] as { list?: EmailMetadata[] } | undefined;
+  const eResp = res.methodResponses.find((r) => r[2] === 'e')?.[1] as
+    | { list?: EmailMetadata[]; state?: string }
+    | undefined;
   const tResp = res.methodResponses.find((r) => r[2] === 't')?.[1] as { list?: Thread[] } | undefined;
 
   const orderedIds = qResp?.ids ?? [];
@@ -237,34 +253,39 @@ export async function fetchThreadList(
   }
 
   const threadById = new Map<string, Thread>();
-  const missingMemberIds: string[] = [];
+  const missingSet = new Set<string>();
   for (const thread of tResp?.list ?? []) {
     threadById.set(thread.id, thread);
     for (const eid of thread.emailIds) {
       if (!memberCache.has(eid)) {
-        missingMemberIds.push(eid);
+        missingSet.add(eid);
       }
     }
   }
 
-  // Roundtrip 2 (bounded by maxObjectsInGet): fetch only uncached thread member summaries
-  const chunkSize = Math.max(1, client.maxObjectsInGet);
-  for (let i = 0; i < missingMemberIds.length; i += chunkSize) {
-    const chunk = missingMemberIds.slice(i, i + chunkSize);
-    const mRes = await client.call([
-      [
+  // Roundtrip 2: batch all missing thread member chunks into a single JMAP request
+  const missingMemberIds = [...missingSet];
+  if (missingMemberIds.length > 0) {
+    const chunkSize = Math.max(1, client.maxObjectsInGet);
+    const memberCalls: [string, Record<string, unknown>, string][] = [];
+    for (let i = 0; i < missingMemberIds.length; i += chunkSize) {
+      const chunk = missingMemberIds.slice(i, i + chunkSize);
+      memberCalls.push([
         'Email/get',
         {
           accountId: client.accountId,
           ids: chunk,
           properties: MEMBER_SUMMARY_PROPS,
         },
-        'm',
-      ],
-    ]);
-    const list = (mRes.methodResponses[0]?.[1] as { list?: LightweightMember[] } | undefined)?.list ?? [];
-    for (const m of list) {
-      memberCache.set(m.id, m);
+        `m${memberCalls.length}`,
+      ]);
+    }
+    const mRes = await client.call(memberCalls, undefined, signal);
+    for (const [, payload] of mRes.methodResponses) {
+      const list = (payload as { list?: LightweightMember[] } | undefined)?.list ?? [];
+      for (const m of list) {
+        memberCache.set(m.id, m);
+      }
     }
   }
 
@@ -280,6 +301,7 @@ export async function fetchThreadList(
     threads,
     total: qResp?.total ?? threads.length,
     queryState: qResp?.queryState ?? '',
+    emailState: eResp?.state ?? '',
   };
 }
 
@@ -290,21 +312,26 @@ export async function fetchThreadList(
 export async function fetchConversation(
   client: JmapClient,
   threadId: string,
-  bodyCache: Map<string, EmailFull['bodyValues']>,
+  bodyCache: CacheStore<string, EmailFull['bodyValues']>,
   extraExpandIds?: ReadonlySet<string>,
+  signal?: AbortSignal,
 ): Promise<{ emails: EmailFull[]; expandedIds: Set<string> }> {
-  const res = await client.call([
-    ['Thread/get', { accountId: client.accountId, ids: [threadId] }, 't'],
+  const res = await client.call(
     [
-      'Email/get',
-      {
-        accountId: client.accountId,
-        '#ids': { resultOf: 't', name: 'Thread/get', path: '/list/*/emailIds' },
-        properties: CONVERSATION_META_PROPS,
-      },
-      'e',
+      ['Thread/get', { accountId: client.accountId, ids: [threadId] }, 't'],
+      [
+        'Email/get',
+        {
+          accountId: client.accountId,
+          '#ids': { resultOf: 't', name: 'Thread/get', path: '/list/*/emailIds' },
+          properties: CONVERSATION_META_PROPS,
+        },
+        'e',
+      ],
     ],
-  ]);
+    undefined,
+    signal,
+  );
 
   const tList = (res.methodResponses.find((r) => r[2] === 't')?.[1] as { list?: Thread[] } | undefined)?.list ?? [];
   const eList = (res.methodResponses.find((r) => r[2] === 'e')?.[1] as { list?: EmailFull[] } | undefined)?.list ?? [];
@@ -326,7 +353,7 @@ export async function fetchConversation(
   // Fetch bodies only for expanded messages not already cached
   const idsToFetch = [...expandedIds].filter((id) => !bodyCache.has(id));
   if (idsToFetch.length > 0) {
-    const fetched = await fetchEmailBodies(client, idsToFetch);
+    const fetched = await fetchEmailBodies(client, idsToFetch, undefined, signal);
     for (const [id, bv] of fetched) {
       bodyCache.set(id, bv);
     }
@@ -344,24 +371,29 @@ export async function fetchEmailBodies(
   client: JmapClient,
   emailIds: string[],
   maxBodyValueBytes = 524_288,
+  signal?: AbortSignal,
 ): Promise<Map<string, EmailFull['bodyValues']>> {
   const result = new Map<string, EmailFull['bodyValues']>();
   if (emailIds.length === 0) return result;
 
-  const res = await client.call([
+  const res = await client.call(
     [
-      'Email/get',
-      {
-        accountId: client.accountId,
-        ids: emailIds,
-        properties: ['id', 'bodyValues'],
-        fetchHTMLBodyValues: true,
-        fetchTextBodyValues: true,
-        maxBodyValueBytes,
-      },
-      'b',
+      [
+        'Email/get',
+        {
+          accountId: client.accountId,
+          ids: emailIds,
+          properties: ['id', 'bodyValues'],
+          fetchHTMLBodyValues: true,
+          fetchTextBodyValues: true,
+          maxBodyValueBytes,
+        },
+        'b',
+      ],
     ],
-  ]);
+    undefined,
+    signal,
+  );
 
   const list = (res.methodResponses[0]?.[1] as { list?: Pick<EmailFull, 'id' | 'bodyValues'>[] } | undefined)?.list ?? [];
   for (const item of list) {

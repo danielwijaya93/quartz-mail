@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailFull, Identity, Mailbox, ThreadSummary } from '../../shared/jmap-types.js';
-import { fetchBootstrap, JmapClient } from '../jmap/client.js';
+import { applyMailboxDelta, fetchBootstrap, isAbortError, JmapClient } from '../jmap/client.js';
 import { sendEmail, type ComposePayload } from '../jmap/compose.js';
 import {
   fetchConversation,
@@ -11,6 +11,7 @@ import {
   type ThreadListFilter,
 } from '../jmap/queries.js';
 import { JmapEventStream, type SseStatus } from '../jmap/sse.js';
+import { LruCache } from '../utils/lru.js';
 
 export type NavTarget =
   | { kind: 'mailbox'; mailboxId: string }
@@ -41,6 +42,9 @@ export interface MailAppState {
   toast: string | null;
 }
 
+const BODY_CACHE_MAX = 100;
+const MEMBER_CACHE_MAX = 1000;
+
 export function useMailApp() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -68,9 +72,20 @@ export function useMailApp() {
   const [sseStatus, setSseStatus] = useState<SseStatus>('connecting');
   const [toast, setToast] = useState<string | null>(null);
 
-  const memberCacheRef = useRef<Map<string, LightweightMember>>(new Map());
-  const bodyCacheRef = useRef<Map<string, EmailFull['bodyValues']>>(new Map());
+  const memberCacheRef = useRef<LruCache<string, LightweightMember>>(new LruCache(MEMBER_CACHE_MAX));
+  const bodyCacheRef = useRef<LruCache<string, EmailFull['bodyValues']>>(new LruCache(BODY_CACHE_MAX));
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // JMAP state tokens for true delta sync
+  const mailboxStateRef = useRef<string>('');
+  const emailStateRef = useRef<string>('');
+  const queryStateRef = useRef<string>('');
+
+  // In-flight request guards (sequence counters + AbortControllers)
+  const loadThreadsSeqRef = useRef(0);
+  const loadThreadsAbortRef = useRef<AbortController | null>(null);
+  const openThreadSeqRef = useRef(0);
+  const openThreadAbortRef = useRef<AbortController | null>(null);
 
   // Refs for latest state inside SSE callbacks without re-subscribing
   const navRef = useRef(nav);
@@ -87,6 +102,17 @@ export function useMailApp() {
   onlyUnreadRef.current = onlyUnread;
   const onlyAttachmentsRef = useRef(onlyAttachments);
   onlyAttachmentsRef.current = onlyAttachments;
+  const sseStatusRef = useRef(sseStatus);
+  sseStatusRef.current = sseStatus;
+
+  // Clean up timers and in-flight requests on unmount
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      loadThreadsAbortRef.current?.abort();
+      openThreadAbortRef.current?.abort();
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -117,15 +143,32 @@ export function useMailApp() {
       silent = false,
     ) => {
       if (!target) return;
+      loadThreadsAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadThreadsAbortRef.current = controller;
+      const seq = ++loadThreadsSeqRef.current;
+
       if (!silent) setThreadsLoading(true);
       try {
-        const res = await fetchThreadList(c, buildFilter(target, unread, att), mbs, memberCacheRef.current, 50, 0);
+        const res = await fetchThreadList(
+          c,
+          buildFilter(target, unread, att),
+          mbs,
+          memberCacheRef.current,
+          50,
+          0,
+          controller.signal,
+        );
+        if (seq !== loadThreadsSeqRef.current) return;
         setThreads(res.threads);
         setThreadsTotal(res.total);
+        if (res.queryState) queryStateRef.current = res.queryState;
+        if (res.emailState) emailStateRef.current = res.emailState;
       } catch (err) {
+        if (isAbortError(err) || seq !== loadThreadsSeqRef.current) return;
         showToast(err instanceof Error ? err.message : 'Failed to load messages');
       } finally {
-        if (!silent) setThreadsLoading(false);
+        if (!silent && seq === loadThreadsSeqRef.current) setThreadsLoading(false);
       }
     },
     [buildFilter, showToast],
@@ -134,10 +177,22 @@ export function useMailApp() {
   const openThread = useCallback(
     async (threadId: string) => {
       if (!client) return;
+      openThreadAbortRef.current?.abort();
+      const controller = new AbortController();
+      openThreadAbortRef.current = controller;
+      const seq = ++openThreadSeqRef.current;
+
       setActiveThreadId(threadId);
       setConversationLoading(true);
       try {
-        const { emails, expandedIds } = await fetchConversation(client, threadId, bodyCacheRef.current);
+        const { emails, expandedIds } = await fetchConversation(
+          client,
+          threadId,
+          bodyCacheRef.current,
+          undefined,
+          controller.signal,
+        );
+        if (seq !== openThreadSeqRef.current) return;
         setConversation(emails);
         setExpandedEmailIds(expandedIds);
 
@@ -150,16 +205,18 @@ export function useMailApp() {
             const cached = memberCacheRef.current.get(id);
             if (cached) cached.keywords = { ...cached.keywords, $seen: true };
           }
+          const unreadSet = new Set(unreadIds);
           setThreads((prev) => prev.map((t) => (t.threadId === threadId ? { ...t, isUnread: false } : t)));
           setConversation((prev) =>
-            prev.map((e) => (unreadIds.includes(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
+            prev.map((e) => (unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
           );
           client.updateEmails(patch).catch(() => {});
         }
       } catch (err) {
+        if (isAbortError(err) || seq !== openThreadSeqRef.current) return;
         showToast(err instanceof Error ? err.message : 'Failed to open thread');
       } finally {
-        setConversationLoading(false);
+        if (seq === openThreadSeqRef.current) setConversationLoading(false);
       }
     },
     [client, showToast],
@@ -257,13 +314,22 @@ export function useMailApp() {
   }, [client, conversation, expandedEmailIds]);
 
   const refreshMailboxes = useCallback(async (c: JmapClient) => {
-    const { mailboxes: mbs, identities: ids } = await c.fetchMailboxesAndIdentities();
+    const { mailboxes: mbs, mailboxState } = await c.fetchMailboxes();
+    mailboxStateRef.current = mailboxState;
     setMailboxes(mbs);
-    setIdentities(ids);
     return mbs;
   }, []);
 
-  // Bootstrap once on mount
+  const refreshMailboxesIfSseDisconnected = useCallback(
+    async (c: JmapClient) => {
+      if (sseStatusRef.current !== 'connected') {
+        await refreshMailboxes(c);
+      }
+    },
+    [refreshMailboxes],
+  );
+
+  // Bootstrap once on mount (fetches identities once and caches them)
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -275,8 +341,11 @@ export function useMailApp() {
         setConfig(boot.config);
         setClient(jmapClient);
 
-        const mbs = await refreshMailboxes(jmapClient);
+        const { mailboxes: mbs, mailboxState, identities: ids } = await jmapClient.fetchMailboxesAndIdentities();
         if (cancelled) return;
+        mailboxStateRef.current = mailboxState;
+        setMailboxes(mbs);
+        setIdentities(ids);
 
         const inbox = mbs.find((m) => m.role === 'inbox') ?? mbs[0];
         if (inbox) {
@@ -296,77 +365,136 @@ export function useMailApp() {
     return () => {
       cancelled = true;
     };
-  }, [loadThreads, refreshMailboxes]);
+  }, [loadThreads]);
 
-  // Real-time SSE sync
+  // Real-time SSE delta sync
   useEffect(() => {
     if (!client) return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    const pendingTypes = new Set<string>();
+    let pendingStates: Record<string, string> = {};
+    let forceFullResync = false;
+
+    const syncOpenConversation = async (openThreadId: string) => {
+      const prevIds = new Set(conversationRef.current.map((e) => e.id));
+      const prevExpanded = new Set(expandedEmailIdsRef.current);
+      const { emails } = await fetchConversation(client, openThreadId, bodyCacheRef.current, prevExpanded);
+      if (activeThreadIdRef.current !== openThreadId) return;
+
+      const newlyArrived = emails.filter((e) => !prevIds.has(e.id));
+      const nextExpanded = new Set(prevExpanded);
+      for (const email of newlyArrived) {
+        nextExpanded.add(email.id);
+      }
+
+      // Auto-mark newly arrived unread replies as $seen if tab is visible
+      const unreadNewIds =
+        document.visibilityState === 'visible'
+          ? newlyArrived.filter((e) => !e.keywords['$seen']).map((e) => e.id)
+          : [];
+
+      if (unreadNewIds.length > 0) {
+        const patch: Record<string, Record<string, unknown>> = {};
+        for (const id of unreadNewIds) {
+          patch[id] = { 'keywords/$seen': true };
+          const cached = memberCacheRef.current.get(id);
+          if (cached) cached.keywords = { ...cached.keywords, $seen: true };
+        }
+        const unreadSet = new Set(unreadNewIds);
+        setConversation(
+          emails.map((e) => (unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
+        );
+        setThreads((prev) => prev.map((t) => (t.threadId === openThreadId ? { ...t, isUnread: false } : t)));
+        client.updateEmails(patch).catch(() => {});
+      } else {
+        setConversation(emails);
+      }
+      setExpandedEmailIds(nextExpanded);
+    };
 
     const flushSync = async () => {
-      const types = new Set(pendingTypes);
-      pendingTypes.clear();
+      const states = pendingStates;
+      const fullResync = forceFullResync;
+      pendingStates = {};
+      forceFullResync = false;
+
       try {
         let mbs = mailboxesRef.current;
-        if (types.has('Mailbox') || types.has('ALL')) {
-          mbs = await refreshMailboxes(client);
-        }
-        if (types.has('Email') || types.has('Thread') || types.has('ALL')) {
-          // Clear member cache entries that may have mutated keywords/mailboxes
-          memberCacheRef.current.clear();
-          await loadThreads(
-            client,
-            navRef.current,
-            mbs,
-            onlyUnreadRef.current,
-            onlyAttachmentsRef.current,
-            true,
-          );
-          if (activeThreadIdRef.current) {
-            const openThreadId = activeThreadIdRef.current;
-            const prevIds = new Set(conversationRef.current.map((e) => e.id));
-            const prevExpanded = new Set(expandedEmailIdsRef.current);
-            const { emails } = await fetchConversation(
-              client,
-              openThreadId,
-              bodyCacheRef.current,
-              prevExpanded,
-            );
-            // Only apply if user is still viewing the same thread
-            if (activeThreadIdRef.current === openThreadId) {
-              const newlyArrived = emails.filter((e) => !prevIds.has(e.id));
-              const nextExpanded = new Set(prevExpanded);
-              for (const email of newlyArrived) {
-                nextExpanded.add(email.id);
-              }
 
-              // Auto-mark newly arrived unread replies as $seen if tab is visible
-              const unreadNewIds =
-                document.visibilityState === 'visible'
-                  ? newlyArrived.filter((e) => !e.keywords['$seen']).map((e) => e.id)
-                  : [];
-
-              if (unreadNewIds.length > 0) {
-                const patch: Record<string, Record<string, unknown>> = {};
-                for (const id of unreadNewIds) {
-                  patch[id] = { 'keywords/$seen': true };
-                  const cached = memberCacheRef.current.get(id);
-                  if (cached) cached.keywords = { ...cached.keywords, $seen: true };
-                }
-                const unreadSet = new Set(unreadNewIds);
-                setConversation(
-                  emails.map((e) => (unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
-                );
-                setThreads((prev) =>
-                  prev.map((t) => (t.threadId === openThreadId ? { ...t, isUnread: false } : t)),
-                );
-                client.updateEmails(patch).catch(() => {});
-              } else {
-                setConversation(emails);
+        // 1. Mailbox delta sync
+        const hasMailboxEvent = fullResync || 'Mailbox' in states;
+        if (hasMailboxEvent) {
+          const incomingMbState = states.Mailbox;
+          if (!fullResync && incomingMbState && incomingMbState === mailboxStateRef.current) {
+            // Already at this mailbox state
+          } else if (!fullResync && mailboxStateRef.current) {
+            const delta = await client.fetchMailboxChanges(mailboxStateRef.current);
+            if (delta.cannotCalculateChanges || delta.hasMoreChanges) {
+              mbs = await refreshMailboxes(client);
+            } else {
+              mailboxStateRef.current = delta.newState;
+              if (delta.created.length > 0 || delta.updated.length > 0 || delta.destroyed.length > 0) {
+                mbs = applyMailboxDelta(mbs, delta);
+                setMailboxes(mbs);
               }
-              setExpandedEmailIds(nextExpanded);
             }
+          } else {
+            mbs = await refreshMailboxes(client);
+          }
+        }
+
+        // 2. Email / Thread delta sync
+        const hasEmailEvent = fullResync || 'Email' in states || 'Thread' in states;
+        if (hasEmailEvent) {
+          const incomingEmailState = states.Email;
+          if (!fullResync && incomingEmailState && incomingEmailState === emailStateRef.current && !('Thread' in states)) {
+            return;
+          }
+
+          let shouldReloadList = true;
+          let shouldReloadConversation = Boolean(activeThreadIdRef.current);
+
+          if (!fullResync && emailStateRef.current) {
+            const delta = await client.fetchEmailChanges(emailStateRef.current);
+            if (delta.cannotCalculateChanges || delta.hasMoreChanges) {
+              memberCacheRef.current.clear();
+            } else {
+              emailStateRef.current = delta.newState;
+              for (const id of delta.updated) {
+                memberCacheRef.current.delete(id);
+              }
+              for (const id of delta.destroyed) {
+                memberCacheRef.current.delete(id);
+                bodyCacheRef.current.delete(id);
+              }
+              const anyChange =
+                delta.created.length > 0 || delta.updated.length > 0 || delta.destroyed.length > 0;
+              shouldReloadList = anyChange;
+
+              if (activeThreadIdRef.current) {
+                const openIds = new Set(conversationRef.current.map((e) => e.id));
+                const touchedOpen =
+                  delta.created.length > 0 ||
+                  delta.updated.some((id) => openIds.has(id)) ||
+                  delta.destroyed.some((id) => openIds.has(id));
+                shouldReloadConversation = touchedOpen;
+              }
+            }
+          } else {
+            memberCacheRef.current.clear();
+          }
+
+          if (shouldReloadList) {
+            await loadThreads(
+              client,
+              navRef.current,
+              mbs,
+              onlyUnreadRef.current,
+              onlyAttachmentsRef.current,
+              true,
+            );
+          }
+          if (shouldReloadConversation && activeThreadIdRef.current) {
+            await syncOpenConversation(activeThreadIdRef.current);
           }
         }
       } catch {
@@ -374,15 +502,19 @@ export function useMailApp() {
       }
     };
 
-    const scheduleSync = (types: Iterable<string>) => {
-      for (const t of types) pendingTypes.add(t);
+    const scheduleSync = (states: Record<string, string>, isFullResync = false) => {
+      if (isFullResync) {
+        forceFullResync = true;
+      } else {
+        Object.assign(pendingStates, states);
+      }
       if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(flushSync, 300);
+      debounceTimer = setTimeout(flushSync, 250);
     };
 
     const stream = new JmapEventStream(client.buildEventSourceUrl(), client.accountId, {
-      onStateChange: (changed) => scheduleSync(changed),
-      onResyncNeeded: () => scheduleSync(['ALL']),
+      onStateChange: (changedStates) => scheduleSync(changedStates, false),
+      onResyncNeeded: () => scheduleSync({}, true),
       onStatusChange: setSseStatus,
     });
     stream.start();
@@ -425,7 +557,12 @@ export function useMailApp() {
     const mbs = await refreshMailboxes(client);
     await loadThreads(client, nav, mbs, onlyUnread, onlyAttachments);
     if (activeThreadId) {
-      const { emails } = await fetchConversation(client, activeThreadId, bodyCacheRef.current);
+      const { emails } = await fetchConversation(
+        client,
+        activeThreadId,
+        bodyCacheRef.current,
+        expandedEmailIdsRef.current,
+      );
       setConversation(emails);
     }
   }, [activeThreadId, client, loadThreads, nav, onlyAttachments, onlyUnread, refreshMailboxes]);
@@ -448,13 +585,13 @@ export function useMailApp() {
       );
       try {
         await client.updateEmails(patch);
-        await refreshMailboxes(client);
+        await refreshMailboxesIfSseDisconnected(client);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to update read state');
         manualRefresh();
       }
     },
-    [client, manualRefresh, refreshMailboxes, showToast, threads],
+    [client, manualRefresh, refreshMailboxesIfSseDisconnected, showToast, threads],
   );
 
   const toggleStarThread = useCallback(
@@ -539,13 +676,13 @@ export function useMailApp() {
 
       try {
         await client.updateEmails(patch);
-        await refreshMailboxes(client);
+        await refreshMailboxesIfSseDisconnected(client);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to archive');
         manualRefresh();
       }
     },
-    [activeThreadId, client, mailboxes, manualRefresh, refreshMailboxes, showToast, threads],
+    [activeThreadId, client, mailboxes, manualRefresh, refreshMailboxesIfSseDisconnected, showToast, threads],
   );
 
   const trashThreads = useCallback(
@@ -573,13 +710,13 @@ export function useMailApp() {
           await client.updateEmails(patch);
           showToast(threadIds.length === 1 ? 'Moved to Trash' : `${threadIds.length} moved to Trash`);
         }
-        await refreshMailboxes(client);
+        await refreshMailboxesIfSseDisconnected(client);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to delete');
         manualRefresh();
       }
     },
-    [activeThreadId, client, mailboxes, manualRefresh, nav, refreshMailboxes, showToast, threads],
+    [activeThreadId, client, mailboxes, manualRefresh, nav, refreshMailboxesIfSseDisconnected, showToast, threads],
   );
 
   const handleSendEmail = useCallback(
@@ -589,16 +726,21 @@ export function useMailApp() {
       showToast('Message sent');
       // Refresh thread if replying in-place
       if (activeThreadId) {
-        const { emails } = await fetchConversation(client, activeThreadId, bodyCacheRef.current);
+        const { emails } = await fetchConversation(
+          client,
+          activeThreadId,
+          bodyCacheRef.current,
+          expandedEmailIdsRef.current,
+        );
         setConversation(emails);
         const latest = emails[emails.length - 1];
         if (latest) {
           setExpandedEmailIds((prev) => new Set(prev).add(latest.id));
         }
       }
-      refreshMailboxes(client).catch(() => {});
+      refreshMailboxesIfSseDisconnected(client).catch(() => {});
     },
-    [activeThreadId, client, config, identities, mailboxes, refreshMailboxes, showToast],
+    [activeThreadId, client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected, showToast],
   );
 
   return {

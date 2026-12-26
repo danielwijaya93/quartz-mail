@@ -11,6 +11,14 @@ export default defineConfig({
     outDir: 'dist/client',
     emptyOutDir: true,
     target: 'esnext',
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ['react', 'react-dom'],
+          sanitizer: ['dompurify'],
+        },
+      },
+    },
   },
   server: {
     port: 5173,

@@ -1,3 +1,5 @@
+import { INLINE_MIME_ALLOWLIST, normalizeMimeType } from '../../shared/mime.js';
+
 export function formatListTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
@@ -37,15 +39,7 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function isPreviewableMime(mime: string): boolean {
-  const base = (mime.split(';')[0] ?? '').trim().toLowerCase();
-  return (
-    base === 'image/png' ||
-    base === 'image/jpeg' ||
-    base === 'image/gif' ||
-    base === 'image/webp' ||
-    base === 'application/pdf' ||
-    base === 'text/plain'
-  );
+  return INLINE_MIME_ALLOWLIST.has(normalizeMimeType(mime));
 }
 
 /**

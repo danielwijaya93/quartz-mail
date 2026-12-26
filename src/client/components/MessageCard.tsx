@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronUp, Download, Eye, Image as ImageIcon, Paperclip, Reply, Star, Sun } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailBodyPart, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
+import { useTheme } from '../state/ThemeContext.js';
 import { resolveDisplayContact } from '../utils/contacts.js';
 import {
   cleanPreviewSnippet,
@@ -13,29 +14,6 @@ import {
 } from '../utils/format.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../utils/quotes.js';
 import { buildCidMap, prepareEmailIframeDoc } from '../utils/sanitize.js';
-
-function useIsDarkTheme(): boolean {
-  const compute = () => {
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.content;
-    if (meta === 'dark') return true;
-    if (meta === 'light') return false;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  };
-  const [dark, setDark] = useState(compute);
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const sync = () => setDark(compute());
-    mq.addEventListener('change', sync);
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const obs = meta ? new MutationObserver(sync) : null;
-    if (meta && obs) obs.observe(meta, { attributes: true, attributeFilter: ['content'] });
-    return () => {
-      mq.removeEventListener('change', sync);
-      obs?.disconnect();
-    };
-  }, []);
-  return dark;
-}
 
 interface MessageCardProps {
   email: EmailFull;
@@ -50,7 +28,7 @@ interface MessageCardProps {
   onPreviewAttachment: (att: EmailBodyPart) => void;
 }
 
-export function MessageCard({
+export const MessageCard = memo(function MessageCard({
   email,
   config,
   client,
@@ -67,7 +45,7 @@ export function MessageCard({
   const [forceLightCard, setForceLightCard] = useState(false);
   const [iframeHeight, setIframeHeight] = useState(28);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const isDarkTheme = useIsDarkTheme();
+  const { isDark: isDarkTheme } = useTheme();
   const renderDark = isDarkTheme && !forceLightCard;
 
   const sender = resolveDisplayContact(email.from?.[0], config);
@@ -79,30 +57,31 @@ export function MessageCard({
   const textValue = textPartId ? email.bodyValues?.[textPartId] : undefined;
   const isTruncated = Boolean(htmlValue?.isTruncated || textValue?.isTruncated);
 
-  const cidMap = useMemo(
-    () => buildCidMap(email.attachments, (blobId, name, type) => client.buildDownloadUrl(blobId, name, type)),
-    [client, email.attachments],
-  );
+  // Skip DOMPurify / HTML sanitization / quote splitting entirely when collapsed
+  const cidMap = useMemo(() => {
+    if (!expanded) return null;
+    return buildCidMap(email.attachments, (blobId, name, type) => client.buildDownloadUrl(blobId, name, type));
+  }, [client, email.attachments, expanded]);
 
   const htmlSplit = useMemo(() => {
-    if (!htmlValue?.value) return null;
+    if (!expanded || !htmlValue?.value) return null;
     return splitHtmlQuotes(htmlValue.value);
-  }, [htmlValue?.value]);
+  }, [expanded, htmlValue?.value]);
 
   const preparedHtml = useMemo(() => {
-    if (!htmlSplit) return null;
+    if (!expanded || !htmlSplit || !cidMap) return null;
     const combinedHtml = showQuotes && htmlSplit.quoted ? `${htmlSplit.main}${htmlSplit.quoted}` : htmlSplit.main;
     return prepareEmailIframeDoc(combinedHtml, {
       allowRemoteImages,
       cidMap,
       isDarkSurface: renderDark,
     });
-  }, [allowRemoteImages, cidMap, htmlSplit, renderDark, showQuotes]);
+  }, [allowRemoteImages, cidMap, expanded, htmlSplit, renderDark, showQuotes]);
 
   const plainSplit = useMemo(() => {
-    if (preparedHtml || !textValue?.value) return null;
+    if (!expanded || preparedHtml || !textValue?.value) return null;
     return splitPlainTextQuotes(textValue.value);
-  }, [preparedHtml, textValue?.value]);
+  }, [expanded, preparedHtml, textValue?.value]);
 
   // Visible attachments: hide inline cid: images already rendered inside the HTML body
   const visibleAttachments = useMemo(() => {
@@ -381,4 +360,4 @@ export function MessageCard({
       </div>
     </article>
   );
-}
+});

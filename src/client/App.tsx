@@ -1,14 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Keyboard, Menu } from 'lucide-react';
 import type { EmailAddress, EmailBodyPart } from '../shared/jmap-types.js';
 import { useMailApp } from './state/useMailApp.js';
-import { AttachmentPreview } from './components/AttachmentPreview.js';
-import { ComposeModal } from './components/ComposeModal.js';
-import { ShortcutHelp } from './components/ShortcutHelp.js';
 import { Sidebar } from './components/Sidebar.js';
 import { ThemeToggle } from './components/ThemeToggle.js';
 import { ThreadList } from './components/ThreadList.js';
 import { ThreadView } from './components/ThreadView.js';
+
+const AttachmentPreview = lazy(() =>
+  import('./components/AttachmentPreview.js').then((m) => ({ default: m.AttachmentPreview })),
+);
+const ComposeModal = lazy(() =>
+  import('./components/ComposeModal.js').then((m) => ({ default: m.ComposeModal })),
+);
+const ShortcutHelp = lazy(() =>
+  import('./components/ShortcutHelp.js').then((m) => ({ default: m.ShortcutHelp })),
+);
 
 function isTypingTarget(el: EventTarget | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
@@ -40,16 +47,31 @@ export function App() {
     return out;
   }, [app.threads]);
 
-  // Keyboard shortcuts
+  const shortcutStateRef = useRef({
+    app,
+    composeOpen,
+    shortcutsOpen,
+    previewAttachment,
+  });
+  shortcutStateRef.current = { app, composeOpen, shortcutsOpen, previewAttachment };
+
+  // Stable global keyboard shortcuts listener (attached once)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === '?') {
+      const { app: cur, composeOpen: isCompose, shortcutsOpen: isHelp, previewAttachment: preview } =
+        shortcutStateRef.current;
+
+      if (e.key === '?' && !isCompose && !preview) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
+
+      // Disable list/thread shortcuts while any modal or overlay is active
+      if (isCompose || isHelp || preview) return;
+
       if (e.key === 'c') {
         e.preventDefault();
         setComposeInitialTo(undefined);
@@ -57,22 +79,22 @@ export function App() {
         return;
       }
 
-      if (app.activeThreadId) {
+      if (cur.activeThreadId) {
         if (e.key === 'Escape') {
           e.preventDefault();
-          app.setActiveThreadId(null);
+          cur.setActiveThreadId(null);
         } else if (e.key === 'r') {
           e.preventDefault();
           setReplyTrigger((n) => n + 1);
         } else if (e.key === 'e') {
           e.preventDefault();
-          app.archiveThreads([app.activeThreadId]);
+          cur.archiveThreads([cur.activeThreadId]);
         } else if (e.key === '#') {
           e.preventDefault();
-          app.trashThreads([app.activeThreadId]);
+          cur.trashThreads([cur.activeThreadId]);
         } else if (e.key === 's') {
           e.preventDefault();
-          app.toggleStarThread(app.activeThreadId);
+          cur.toggleStarThread(cur.activeThreadId);
         }
         return;
       }
@@ -80,59 +102,59 @@ export function App() {
       // Thread list shortcuts
       if (e.key === 'j') {
         e.preventDefault();
-        app.setFocusedIndex((i) => Math.min(i + 1, Math.max(0, app.threads.length - 1)));
+        cur.setFocusedIndex((i) => Math.min(i + 1, Math.max(0, cur.threads.length - 1)));
       } else if (e.key === 'k') {
         e.preventDefault();
-        app.setFocusedIndex((i) => Math.max(i - 1, 0));
+        cur.setFocusedIndex((i) => Math.max(i - 1, 0));
       } else if (e.key === 'Enter' || e.key === 'o') {
-        const focused = app.threads[app.focusedIndex];
+        const focused = cur.threads[cur.focusedIndex];
         if (focused) {
           e.preventDefault();
-          app.openThread(focused.threadId);
+          cur.openThread(focused.threadId);
         }
       } else if (e.key === 'x') {
-        const focused = app.threads[app.focusedIndex];
+        const focused = cur.threads[cur.focusedIndex];
         if (focused) {
           e.preventDefault();
-          const next = new Set(app.selectedThreadIds);
+          const next = new Set(cur.selectedThreadIds);
           if (next.has(focused.threadId)) next.delete(focused.threadId);
           else next.add(focused.threadId);
-          app.setSelectedThreadIds(next);
+          cur.setSelectedThreadIds(next);
         }
       } else if (e.key === 'e') {
         const targets =
-          app.selectedThreadIds.size > 0
-            ? [...app.selectedThreadIds]
-            : app.threads[app.focusedIndex]
-              ? [app.threads[app.focusedIndex]!.threadId]
+          cur.selectedThreadIds.size > 0
+            ? [...cur.selectedThreadIds]
+            : cur.threads[cur.focusedIndex]
+              ? [cur.threads[cur.focusedIndex]!.threadId]
               : [];
         if (targets.length > 0) {
           e.preventDefault();
-          app.archiveThreads(targets);
+          cur.archiveThreads(targets);
         }
       } else if (e.key === '#') {
         const targets =
-          app.selectedThreadIds.size > 0
-            ? [...app.selectedThreadIds]
-            : app.threads[app.focusedIndex]
-              ? [app.threads[app.focusedIndex]!.threadId]
+          cur.selectedThreadIds.size > 0
+            ? [...cur.selectedThreadIds]
+            : cur.threads[cur.focusedIndex]
+              ? [cur.threads[cur.focusedIndex]!.threadId]
               : [];
         if (targets.length > 0) {
           e.preventDefault();
-          app.trashThreads(targets);
+          cur.trashThreads(targets);
         }
       } else if (e.key === 's') {
-        const focused = app.threads[app.focusedIndex];
+        const focused = cur.threads[cur.focusedIndex];
         if (focused) {
           e.preventDefault();
-          app.toggleStarThread(focused.threadId);
+          cur.toggleStarThread(focused.threadId);
         }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [app]);
+  }, []);
 
   if (app.loading) {
     return (
@@ -307,26 +329,38 @@ export function App() {
         </main>
       </div>
 
-      {/* Floating Compose Drawer */}
-      <ComposeModal
-        open={composeOpen}
-        initialTo={composeInitialTo}
-        config={app.config}
-        client={app.client}
-        knownContacts={knownContacts}
-        onSend={app.handleSendEmail}
-        onClose={() => setComposeOpen(false)}
-      />
+      {/* Floating Compose Drawer (lazy-loaded) */}
+      {composeOpen && (
+        <Suspense fallback={null}>
+          <ComposeModal
+            open={composeOpen}
+            initialTo={composeInitialTo}
+            config={app.config}
+            client={app.client}
+            knownContacts={knownContacts}
+            onSend={app.handleSendEmail}
+            onClose={() => setComposeOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      {/* Native <dialog> Attachment Preview */}
-      <AttachmentPreview
-        attachment={previewAttachment}
-        client={app.client}
-        onClose={() => setPreviewAttachment(null)}
-      />
+      {/* Native <dialog> Attachment Preview (lazy-loaded) */}
+      {previewAttachment && (
+        <Suspense fallback={null}>
+          <AttachmentPreview
+            attachment={previewAttachment}
+            client={app.client}
+            onClose={() => setPreviewAttachment(null)}
+          />
+        </Suspense>
+      )}
 
-      {/* Native <dialog> Keyboard Shortcuts */}
-      <ShortcutHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {/* Native <dialog> Keyboard Shortcuts (lazy-loaded) */}
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutHelp open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
 
       {/* Toast Notification */}
       {app.toast && (
