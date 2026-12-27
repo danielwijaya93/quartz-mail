@@ -5,7 +5,7 @@ import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailAddress, EmailFull } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
 import { renderMarkdownToEmailHtml, type ComposePayload, type UploadedAttachment } from '../jmap/compose.js';
-import { getQuickAliases, parseRecipientList } from '../utils/contacts.js';
+import { parseRecipientList } from '../utils/contacts.js';
 import { clearSavedDraft, loadSavedDraft, saveDraftToStorage } from '../utils/drafts.js';
 import { formatFileSize } from '../utils/format.js';
 import { RecipientInput } from './RecipientInput.js';
@@ -47,8 +47,6 @@ function normalizeInitialRecipients(
   }
   return out;
 }
-
-const AGENT_QUICK_CHIPS = ['/status', '/stop'] as const;
 
 export function ComposerForm({
   config,
@@ -155,11 +153,6 @@ export function ComposerForm({
     };
   }, [body, previewMode]);
 
-  const isReplyingToAgent = useMemo(() => {
-    const quickEmails = new Set(getQuickAliases(config).map((a) => a.email.toLowerCase()));
-    return toList.some((addr) => quickEmails.has(addr.email.toLowerCase()));
-  }, [config, toList]);
-
   const hasUnsavedContent = useMemo(() => {
     return body.trim().length > 0 && body.trim() !== initialBody.trim();
   }, [body, initialBody]);
@@ -229,16 +222,6 @@ export function ComposerForm({
     }
     if (draftKey) clearSavedDraft(draftKey);
     onCancel();
-  };
-
-  const handleInsertChip = (cmd: string) => {
-    setDraftRestoredNotice(false);
-    setPreviewMode(false);
-    setBody((prev) => {
-      const trimmed = prev.trim();
-      return trimmed ? `${prev.trimEnd()}\n${cmd}` : cmd;
-    });
-    setTimeout(() => bodyRef.current?.focus(), 0);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -319,44 +302,6 @@ export function ComposerForm({
             placeholder="Subject"
             className="w-full bg-transparent text-sm text-[var(--fg)] outline-none placeholder:text-[var(--fg-subtle)]"
           />
-        </div>
-      )}
-
-      {/* Subtle toolbar for Agent quick chips + Markdown preview toggle + Draft notice */}
-      {(isReplyingToAgent || draftRestoredNotice || body.length > 0) && (
-        <div className="px-4 py-1.5 border-b border-[var(--border)]/60 flex items-center gap-2 flex-wrap shrink-0 bg-[var(--bg)]/40">
-          {isReplyingToAgent && (
-            <div className="flex items-center gap-1.5">
-              {AGENT_QUICK_CHIPS.map((cmd) => (
-                <button
-                  key={cmd}
-                  type="button"
-                  onClick={() => handleInsertChip(cmd)}
-                  title={`Insert ${cmd} command`}
-                  className="px-2 py-0.5 rounded-full border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[11px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer transition-colors"
-                >
-                  {cmd}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {draftRestoredNotice && (
-            <span className="text-[11px] text-[var(--fg-muted)]">Draft restored</span>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setPreviewMode((p) => !p)}
-            className={`ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-              previewMode
-                ? 'bg-[var(--accent-bg)] text-[var(--accent)]'
-                : 'text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            {previewMode ? <Pencil className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-            {previewMode ? 'Edit' : 'Preview'}
-          </button>
         </div>
       )}
 
@@ -447,6 +392,20 @@ export function ComposerForm({
             <Paperclip className="w-4 h-4" />
           </button>
           {uploading && <span className="text-xs text-[var(--fg-muted)]">Uploading…</span>}
+          <button
+            type="button"
+            onClick={() => setPreviewMode((p) => !p)}
+            aria-pressed={previewMode}
+            title={previewMode ? 'Back to editing (Markdown)' : 'Preview rendered Markdown'}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              previewMode
+                ? 'bg-[var(--accent-bg)] text-[var(--accent)]'
+                : 'text-[var(--fg-muted)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)]'
+            }`}
+          >
+            {previewMode ? <Pencil className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            {previewMode ? 'Edit' : 'Preview'}
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
@@ -470,6 +429,9 @@ export function ComposerForm({
             </div>
           ) : (
             <>
+              {draftRestoredNotice && (
+                <span className="text-[11px] text-[var(--fg-muted)]">Draft restored</span>
+              )}
               <span className="text-[11px] text-[var(--fg-subtle)] hidden sm:inline">Ctrl+Enter to send</span>
               <button
                 type="button"
