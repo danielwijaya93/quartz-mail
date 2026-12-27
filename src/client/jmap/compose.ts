@@ -210,13 +210,9 @@ export function buildDraftAndSubmissionCalls(
     ...(payload.cc && payload.cc.length > 0 ? { cc: payload.cc } : {}),
     subject: payload.subject,
     ...threading,
-    bodyStructure: {
-      type: 'multipart/alternative',
-      subParts: [
-        { partId: 'text', type: 'text/plain' },
-        { partId: 'html', type: 'text/html' },
-      ],
-    },
+    // RFC 8621 §4.6: use textBody/htmlBody (not bodyStructure) so attachments can be supplied alongside body parts
+    textBody: [{ partId: 'text', type: 'text/plain' }],
+    htmlBody: [{ partId: 'html', type: 'text/html' }],
     bodyValues: {
       text: { value: textBody },
       html: { value: htmlBody },
@@ -298,25 +294,63 @@ export async function sendEmail(
     htmlBody,
   );
 
-  const res = await client.call(calls, [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION]);
+  const res = await client.call(calls, [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION], undefined, undefined, false);
 
-  const emailRes = res.methodResponses.find((r) => r[2] === 'e')?.[1] as
-    | { created?: { draft?: { id: string } }; notCreated?: Record<string, unknown> }
+  const emailTuple = res.methodResponses.find((r) => r[2] === 'e');
+  const subTuple = res.methodResponses.find((r) => r[2] === 's');
+
+  if (emailTuple?.[0] === 'error') {
+    const errPayload = emailTuple[1];
+    throw new JmapError(
+      `JMAP error: ${String(errPayload.type ?? 'unknown')} ${String(errPayload.description ?? '')}`.trim(),
+      String(errPayload.type ?? 'unknown'),
+      errPayload,
+    );
+  }
+
+  const emailRes = emailTuple?.[1] as
+    | { created?: { draft?: { id: string } }; notCreated?: Record<string, { type?: string; description?: string }> }
     | undefined;
-  const subRes = res.methodResponses.find((r) => r[2] === 's')?.[1] as
-    | { created?: { sub?: { id: string } }; notCreated?: Record<string, unknown> }
+  const subRes = subTuple?.[1] as
+    | { created?: { sub?: { id: string } }; notCreated?: Record<string, { type?: string; description?: string }> }
     | undefined;
 
   if (emailRes?.notCreated?.draft) {
-    throw new JmapError('Failed to create email draft', 'notCreated', emailRes.notCreated.draft);
+    const err = emailRes.notCreated.draft;
+    const detail = [err.type, err.description].filter(Boolean).join(': ');
+    throw new JmapError(
+      detail ? `Failed to create email draft (${detail})` : 'Failed to create email draft',
+      err.type ?? 'notCreated',
+      err,
+    );
   }
+
+  if (subTuple?.[0] === 'error') {
+    const createdDraftId = emailRes?.created?.draft?.id;
+    if (createdDraftId) {
+      await client.updateEmails({}, [createdDraftId]).catch(() => {});
+    }
+    const errPayload = subTuple[1];
+    throw new JmapError(
+      `JMAP error: ${String(errPayload.type ?? 'unknown')} ${String(errPayload.description ?? '')}`.trim(),
+      String(errPayload.type ?? 'unknown'),
+      errPayload,
+    );
+  }
+
   if (subRes?.notCreated?.sub) {
     // Clean up failed draft so it does not silently strand
     const createdDraftId = emailRes?.created?.draft?.id;
     if (createdDraftId) {
       await client.updateEmails({}, [createdDraftId]).catch(() => {});
     }
-    throw new JmapError('Email submission rejected by server', 'notSubmitted', subRes.notCreated.sub);
+    const err = subRes.notCreated.sub;
+    const detail = [err.type, err.description].filter(Boolean).join(': ');
+    throw new JmapError(
+      detail ? `Email submission rejected by server (${detail})` : 'Email submission rejected by server',
+      err.type ?? 'notSubmitted',
+      err,
+    );
   }
 
   if (payload.replaceDraftId) {

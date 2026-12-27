@@ -126,6 +126,7 @@ export class JmapClient {
     using: string[] = [JMAP_CORE, JMAP_MAIL],
     signal?: AbortSignal,
     timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
+    throwOnMethodError = true,
   ): Promise<JmapResponse> {
     const { signal: effectiveSignal, cleanup } = combineSignalWithTimeout(signal, timeoutMs);
     let res: Response;
@@ -149,13 +150,15 @@ export class JmapClient {
     }
 
     const data = (await res.json()) as JmapResponse;
-    for (const [name, payload] of data.methodResponses) {
-      if (name === 'error') {
-        throw new JmapError(
-          `JMAP error: ${String(payload.type ?? 'unknown')} ${String(payload.description ?? '')}`.trim(),
-          String(payload.type ?? 'unknown'),
-          payload,
-        );
+    if (throwOnMethodError) {
+      for (const [name, payload] of data.methodResponses) {
+        if (name === 'error') {
+          throw new JmapError(
+            `JMAP error: ${String(payload.type ?? 'unknown')} ${String(payload.description ?? '')}`.trim(),
+            String(payload.type ?? 'unknown'),
+            payload,
+          );
+        }
       }
     }
     return data;

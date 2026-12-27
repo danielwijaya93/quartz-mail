@@ -159,6 +159,9 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
     expect(createDraft.mailboxIds).toEqual({ 'mb-drafts': true });
     expect(createDraft.keywords).toEqual({ $draft: true, $seen: true });
+    expect(createDraft.bodyStructure).toBeUndefined();
+    expect(createDraft.textBody).toEqual([{ partId: 'text', type: 'text/plain' }]);
+    expect(createDraft.htmlBody).toEqual([{ partId: 'html', type: 'text/html' }]);
 
     expect(calls[1]![0]).toBe('EmailSubmission/set');
     const onSuccess = calls[1]![1].onSuccessUpdateEmail as Record<string, Record<string, unknown>>;
@@ -167,6 +170,32 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
       'keywords/$draft': null,
       'keywords/$seen': true,
     });
+  });
+
+  it('uses textBody/htmlBody without bodyStructure when sending attachments (RFC 8621 §4.6)', () => {
+    const calls = buildDraftAndSubmissionCalls(
+      'acc1',
+      { email: 'user@example.internal' },
+      'id-1',
+      'mb-drafts',
+      'mb-sent',
+      {
+        to: [{ email: 'quartz@example.internal' }],
+        subject: 'With screenshot',
+        markdownBody: 'See attached.',
+        attachments: [
+          { blobId: 'blob-1', name: 'screen.png', type: 'image/png', size: 12345 },
+        ],
+      },
+    );
+
+    const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
+    expect(createDraft.bodyStructure).toBeUndefined();
+    expect(createDraft.textBody).toEqual([{ partId: 'text', type: 'text/plain' }]);
+    expect(createDraft.htmlBody).toEqual([{ partId: 'html', type: 'text/html' }]);
+    expect(createDraft.attachments).toEqual([
+      { blobId: 'blob-1', name: 'screen.png', type: 'image/png', disposition: 'attachment' },
+    ]);
   });
 });
 
@@ -214,6 +243,91 @@ describe('Thread summary Trash/Junk exclusion', () => {
     expect(summary.isUnread).toBe(false);
     expect(summary.hasAttachment).toBe(false);
     expect(summary.participants.map((p) => p.email)).toEqual(['quartz@example.internal']);
+  });
+
+  it('uses latest non-draft thread member for latestFrom/latestTo even when viewing Sent Items', () => {
+    const sentRep: EmailMetadata = {
+      id: 'e-sent',
+      threadId: 't1',
+      mailboxIds: { 'mb-sent': true },
+      keywords: { $seen: true },
+      receivedAt: '2026-12-27T08:30:00Z',
+      from: [{ email: 'user@example.internal' }],
+      to: [{ email: 'quartz@example.internal' }],
+      subject: 'QQQ, SOXL weekend movement',
+      preview: 'Help to check...',
+      hasAttachment: false,
+    };
+    const thread: Thread = { id: 't1', emailIds: ['e-sent', 'e-reply'] };
+    const members = new Map<string, LightweightMember>([
+      [
+        'e-sent',
+        {
+          id: 'e-sent',
+          threadId: 't1',
+          from: [{ email: 'user@example.internal' }],
+          to: [{ email: 'quartz@example.internal' }],
+          receivedAt: '2026-12-27T08:30:00Z',
+          keywords: { $seen: true },
+          mailboxIds: { 'mb-sent': true },
+          hasAttachment: false,
+        },
+      ],
+      [
+        'e-reply',
+        {
+          id: 'e-reply',
+          threadId: 't1',
+          from: [{ email: 'quartz@example.internal' }],
+          to: [{ email: 'user@example.internal' }],
+          receivedAt: '2026-12-27T08:35:00Z',
+          keywords: { $seen: true },
+          mailboxIds: { 'mb-inbox': true },
+          hasAttachment: false,
+        },
+      ],
+    ]);
+
+    const summary = buildThreadSummary(sentRep, thread, members, new Set(['mb-trash', 'mb-junk']));
+    expect(summary.latestFrom).toEqual([{ email: 'quartz@example.internal' }]);
+    expect(summary.latestTo).toEqual([{ email: 'user@example.internal' }]);
+    expect(getAwaitingReplyAlias(summary.latestFrom, summary.latestTo, TEST_CONFIG)).toBeNull();
+  });
+
+  it('does not show Awaiting reply when the only message is a draft', () => {
+    const draftRep: EmailMetadata = {
+      id: 'e-draft',
+      threadId: 't-draft',
+      mailboxIds: { 'mb-drafts': true },
+      keywords: { $draft: true, $seen: true },
+      receivedAt: '2026-12-27T08:40:00Z',
+      from: [{ email: 'user@example.internal' }],
+      to: [{ email: 'quartz@example.internal' }],
+      subject: 'Draft',
+      preview: 'WIP',
+      hasAttachment: false,
+    };
+    const thread: Thread = { id: 't-draft', emailIds: ['e-draft'] };
+    const members = new Map<string, LightweightMember>([
+      [
+        'e-draft',
+        {
+          id: 'e-draft',
+          threadId: 't-draft',
+          from: [{ email: 'user@example.internal' }],
+          to: [{ email: 'quartz@example.internal' }],
+          receivedAt: '2026-12-27T08:40:00Z',
+          keywords: { $draft: true, $seen: true },
+          mailboxIds: { 'mb-drafts': true },
+          hasAttachment: false,
+        },
+      ],
+    ]);
+
+    const summary = buildThreadSummary(draftRep, thread, members, new Set(['mb-trash', 'mb-junk']));
+    expect(summary.latestFrom).toBeUndefined();
+    expect(summary.latestTo).toBeUndefined();
+    expect(getAwaitingReplyAlias(summary.latestFrom, summary.latestTo, TEST_CONFIG)).toBeNull();
   });
 });
 

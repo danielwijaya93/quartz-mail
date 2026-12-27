@@ -119,9 +119,12 @@ export function ThreadView({
   }, [replyTrigger, emails]);
 
   const latest = emails[emails.length - 1];
+  const latestNonDraft = [...emails].reverse().find((e) => !e.keywords['$draft']);
   const subject = emails[0]?.subject?.trim() || '(no subject)';
   const allExpanded = emails.length > 0 && emails.every((e) => expandedIds.has(e.id));
-  const awaitingAlias = latest ? getAwaitingReplyAlias(latest.from, latest.to, config) : null;
+  const awaitingAlias = latestNonDraft
+    ? getAwaitingReplyAlias(latestNonDraft.from, latestNonDraft.to, config)
+    : null;
 
   const canArchive = hasArchiveMailbox && currentRole !== 'archive';
   const canRestoreToInbox = currentRole === 'archive' || currentRole === 'trash';

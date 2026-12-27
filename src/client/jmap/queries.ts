@@ -20,6 +20,8 @@ export interface LightweightMember {
   id: string;
   threadId: string;
   from?: EmailAddress[] | null;
+  to?: EmailAddress[] | null;
+  receivedAt?: string;
   keywords: Record<string, boolean>;
   mailboxIds: Record<string, boolean>;
   hasAttachment: boolean;
@@ -55,7 +57,16 @@ const LIST_EMAIL_PROPS = [
   'hasAttachment',
 ];
 
-const MEMBER_SUMMARY_PROPS = ['id', 'threadId', 'from', 'keywords', 'mailboxIds', 'hasAttachment'];
+const MEMBER_SUMMARY_PROPS = [
+  'id',
+  'threadId',
+  'from',
+  'to',
+  'receivedAt',
+  'keywords',
+  'mailboxIds',
+  'hasAttachment',
+];
 
 const CONVERSATION_META_PROPS = [
   'id',
@@ -139,6 +150,8 @@ export function buildThreadSummary(
       id: rep.id,
       threadId: rep.threadId,
       from: rep.from,
+      to: rep.to,
+      receivedAt: rep.receivedAt,
       keywords: rep.keywords,
       mailboxIds: rep.mailboxIds,
       hasAttachment: rep.hasAttachment,
@@ -151,6 +164,8 @@ export function buildThreadSummary(
   let isStarred = false;
   let hasAttachment = false;
   const mergedMailboxes: Record<string, boolean> = {};
+  let latestNonDraft: LightweightMember | undefined;
+  let latestNonDraftTime = -Infinity;
 
   for (const m of visibleMembers) {
     if (!m.keywords['$seen']) isUnread = true;
@@ -167,6 +182,18 @@ export function buildThreadSummary(
         participants.push(sender);
       }
     }
+    if (!m.keywords['$draft']) {
+      const parsedTime = m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN;
+      if (Number.isFinite(parsedTime)) {
+        if (parsedTime >= latestNonDraftTime) {
+          latestNonDraftTime = parsedTime;
+          latestNonDraft = m;
+        }
+      } else if (!Number.isFinite(latestNonDraftTime)) {
+        // Fallback to Thread.emailIds chronological order (oldest -> newest)
+        latestNonDraft = m;
+      }
+    }
   }
 
   return {
@@ -178,8 +205,8 @@ export function buildThreadSummary(
     preview: rep.preview || '',
     receivedAt: rep.receivedAt,
     participants,
-    latestFrom: rep.from,
-    latestTo: rep.to,
+    latestFrom: latestNonDraft?.from,
+    latestTo: latestNonDraft?.to,
     isUnread,
     isStarred,
     hasAttachment,
@@ -260,6 +287,8 @@ export async function fetchThreadList(
       id: email.id,
       threadId: email.threadId,
       from: email.from,
+      to: email.to,
+      receivedAt: email.receivedAt,
       keywords: email.keywords,
       mailboxIds: email.mailboxIds,
       hasAttachment: email.hasAttachment,
