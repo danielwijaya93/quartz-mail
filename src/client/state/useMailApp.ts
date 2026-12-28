@@ -1130,6 +1130,7 @@ export function useMailApp() {
     onlyUnread,
     onlyAttachments,
     threads,
+    inboxThreads: inboxThreadsSnapshot,
     threadsTotal,
     threadsLoading,
     threadsError,

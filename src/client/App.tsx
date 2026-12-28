@@ -1,8 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Keyboard, Menu, Search, X } from 'lucide-react';
+import { Bell, BellOff, Keyboard, Menu, Search, X } from 'lucide-react';
 import type { EmailAddress, EmailBodyPart, EmailFull } from '../shared/jmap-types.js';
 import { stripHtmlToText, type UploadedAttachment } from './jmap/compose.js';
 import { useMailApp } from './state/useMailApp.js';
+import { resolveDisplayContact } from './utils/contacts.js';
+import { cleanPreviewSnippet } from './utils/format.js';
+import {
+  getNotificationState,
+  showEmailNotification,
+  toggleNotifications,
+  updateTabBadge,
+  type NotificationState,
+} from './utils/notifications.js';
 import { Sidebar } from './components/Sidebar.js';
 import { ThemeToggle } from './components/ThemeToggle.js';
 import { ThreadList } from './components/ThreadList.js';
@@ -43,6 +52,84 @@ export function App() {
   const [composeInit, setComposeInit] = useState<ComposeDraftInit>({});
   const [previewAttachment, setPreviewAttachment] = useState<EmailBodyPart | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [notifState, setNotifState] = useState<NotificationState>(() => getNotificationState());
+  const seenInboxRef = useRef<Map<string, string> | null>(null);
+
+  const inboxUnreadCount = useMemo(
+    () => app.mailboxes.find((m) => m.role === 'inbox')?.unreadThreads ?? 0,
+    [app.mailboxes],
+  );
+
+  // Sync browser tab title + favicon unread dot
+  useEffect(() => {
+    updateTabBadge(inboxUnreadCount);
+  }, [inboxUnreadCount]);
+
+  // Fire desktop notifications for newly arriving unread Inbox messages
+  useEffect(() => {
+    const config = app.config;
+    if (!config || app.loading) return;
+    const inboxMailbox = app.mailboxes.find((m) => m.role === 'inbox');
+    const isViewingInbox =
+      app.nav?.kind === 'mailbox' &&
+      inboxMailbox &&
+      app.nav.mailboxId === inboxMailbox.id &&
+      !app.onlyUnread &&
+      !app.onlyAttachments &&
+      !app.searchQuery.trim();
+    const list = isViewingInbox ? app.threads : app.inboxThreads;
+    if (seenInboxRef.current === null) {
+      const initial = new Map<string, string>();
+      for (const t of list) initial.set(t.threadId, t.receivedAt);
+      seenInboxRef.current = initial;
+      return;
+    }
+
+    const seen = seenInboxRef.current;
+    const myEmail = config.accountEmail.toLowerCase();
+    for (const t of list) {
+      const prevTs = seen.get(t.threadId);
+      seen.set(t.threadId, t.receivedAt);
+      if (!t.isUnread) continue;
+      if (prevTs !== undefined && prevTs === t.receivedAt) continue;
+      const latestSender = t.latestFrom?.[0];
+      if (latestSender?.email.toLowerCase() === myEmail) continue;
+      const contact = resolveDisplayContact(latestSender, config);
+      const snippet = cleanPreviewSnippet(t.preview);
+      const body = snippet ? `${t.subject || '(no subject)'} — ${snippet}` : t.subject || '(no subject)';
+      showEmailNotification({
+        title: contact.shorthand,
+        body,
+        tag: t.threadId,
+        onClick: () => app.openThread(t.threadId),
+      });
+    }
+  }, [
+    app.config,
+    app.inboxThreads,
+    app.loading,
+    app.mailboxes,
+    app.nav,
+    app.onlyAttachments,
+    app.onlyUnread,
+    app.openThread,
+    app.searchQuery,
+    app.threads,
+  ]);
+
+  const handleToggleNotifications = useCallback(async () => {
+    const next = await toggleNotifications();
+    setNotifState(next);
+    if (next === 'enabled') {
+      app.showToast('Desktop notifications enabled');
+    } else if (next === 'disabled') {
+      app.showToast('Desktop notifications muted');
+    } else if (next === 'denied') {
+      app.showToast('Notifications are blocked — allow them in your browser site settings');
+    } else {
+      app.showToast('Desktop notifications are not supported in this browser');
+    }
+  }, [app]);
   const [replyTrigger, setReplyTrigger] = useState(0);
 
   const [searchInput, setSearchInput] = useState('');
@@ -381,6 +468,28 @@ export function App() {
             />
             <span className="hidden lg:inline">{app.sseStatus === 'connected' ? 'Live' : app.sseStatus}</span>
           </span>
+
+          {notifState !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={handleToggleNotifications}
+              title={
+                notifState === 'enabled'
+                  ? 'Desktop notifications on (click to mute)'
+                  : notifState === 'denied'
+                    ? 'Desktop notifications blocked in browser settings'
+                    : 'Enable desktop notifications'
+              }
+              aria-label="Toggle desktop notifications"
+              className={`p-2 rounded-lg hover:bg-[var(--surface-hover)] cursor-pointer ${
+                notifState === 'enabled'
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'
+              }`}
+            >
+              {notifState === 'enabled' ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+            </button>
+          )}
 
           <button
             type="button"
