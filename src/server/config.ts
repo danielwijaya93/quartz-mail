@@ -20,6 +20,7 @@ export interface ServerConfig {
 
 const DEFAULT_ALIASES: ContactAlias[] = [
   { shorthand: 'quartz', email: 'quartz@example.com', label: 'Quartz', color: '#6366f1' },
+  { shorthand: 'agy', email: 'agy@example.com', label: 'Agy', color: '#f59e0b' },
   { shorthand: 'macmini', email: 'macmini@example.com', label: 'Mac Mini', color: '#0ea5e9' },
   { shorthand: 'me', email: 'user@example.com', label: 'me', color: '#10b981' },
 ];

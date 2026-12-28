@@ -187,15 +187,12 @@ export async function renderMarkdownToEmailHtml(markdown: string): Promise<strin
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.6;">${html}</div>`;
 }
 
-export function buildDraftAndSubmissionCalls(
-  accountId: string,
+export function buildDraftEmailObject(
   from: EmailAddress,
-  identityId: string,
   draftsMailboxId: string,
-  sentMailboxId: string,
   payload: ComposePayload,
   renderedHtml?: string,
-): [string, Record<string, unknown>, string][] {
+): Record<string, unknown> {
   const textBody = payload.markdownBody;
   const htmlBody =
     renderedHtml ??
@@ -227,6 +224,39 @@ export function buildDraftAndSubmissionCalls(
       disposition: 'attachment',
     }));
   }
+
+  return emailCreate;
+}
+
+export function buildDraftOnlyCalls(
+  accountId: string,
+  from: EmailAddress,
+  draftsMailboxId: string,
+  payload: ComposePayload,
+  renderedHtml?: string,
+): [string, Record<string, unknown>, string][] {
+  return [
+    [
+      'Email/set',
+      {
+        accountId,
+        create: { draft: buildDraftEmailObject(from, draftsMailboxId, payload, renderedHtml) },
+      },
+      'e',
+    ],
+  ];
+}
+
+export function buildDraftAndSubmissionCalls(
+  accountId: string,
+  from: EmailAddress,
+  identityId: string,
+  draftsMailboxId: string,
+  sentMailboxId: string,
+  payload: ComposePayload,
+  renderedHtml?: string,
+): [string, Record<string, unknown>, string][] {
+  const emailCreate = buildDraftEmailObject(from, draftsMailboxId, payload, renderedHtml);
 
   return [
     [
@@ -357,5 +387,70 @@ export async function sendEmail(
     await client.updateEmails({}, [payload.replaceDraftId]).catch(() => {});
   }
 
+  return emailRes?.created?.draft?.id ?? '';
+}
+
+/**
+ * Persist a real server-side draft (Drafts mailbox, `$draft` keyword) without
+ * submitting it. Used when a composer is closed/minimized so the draft shows
+ * up in Drafts on every device, not just in this browser's localStorage.
+ * Updates `payload.replaceDraftId` in place when one is already known.
+ * Unlike sending, a draft may have no recipients yet.
+ */
+export async function saveDraft(
+  client: JmapClient,
+  mailboxes: Mailbox[],
+  identities: Identity[],
+  accountEmail: string,
+  payload: ComposePayload,
+): Promise<string> {
+  const draftsId = mailboxes.find((m) => m.role === 'drafts')?.id;
+  if (!draftsId) {
+    throw new JmapError('Account is missing Drafts mailbox');
+  }
+
+  const identity =
+    identities.find((id) => id.email.toLowerCase() === accountEmail.toLowerCase()) ?? identities[0];
+  if (!identity) {
+    throw new JmapError('No JMAP sending identity found for this account');
+  }
+
+  const from: EmailAddress = { name: identity.name || undefined, email: identity.email };
+  const htmlBody = await renderMarkdownToEmailHtml(payload.markdownBody);
+  const draftObject = buildDraftEmailObject(from, draftsId, payload, htmlBody);
+
+  if (payload.replaceDraftId) {
+    await client.updateEmails({ [payload.replaceDraftId]: draftObject });
+    return payload.replaceDraftId;
+  }
+
+  const res = await client.call(
+    buildDraftOnlyCalls(client.accountId, from, draftsId, payload, htmlBody),
+    [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION],
+    undefined,
+    undefined,
+    false,
+  );
+  const emailTuple = res.methodResponses.find((r) => r[2] === 'e');
+  if (emailTuple?.[0] === 'error') {
+    const errPayload = emailTuple[1];
+    throw new JmapError(
+      `JMAP error: ${String(errPayload.type ?? 'unknown')} ${String(errPayload.description ?? '')}`.trim(),
+      String(errPayload.type ?? 'unknown'),
+      errPayload,
+    );
+  }
+  const emailRes = emailTuple?.[1] as
+    | { created?: { draft?: { id: string } }; notCreated?: Record<string, { type?: string; description?: string }> }
+    | undefined;
+  if (emailRes?.notCreated?.draft) {
+    const err = emailRes.notCreated.draft;
+    const detail = [err.type, err.description].filter(Boolean).join(': ');
+    throw new JmapError(
+      detail ? `Failed to save email draft (${detail})` : 'Failed to save email draft',
+      err.type ?? 'notCreated',
+      err,
+    );
+  }
   return emailRes?.created?.draft?.id ?? '';
 }

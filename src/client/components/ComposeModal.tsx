@@ -21,6 +21,8 @@ interface ComposeModalProps {
   knownContacts: EmailAddress[];
   onSend: (payload: ComposePayload) => Promise<void>;
   onClose: () => void;
+  onSaveDraft?: (payload: ComposePayload) => Promise<string>;
+  onDiscardDraft?: (draftId: string) => Promise<void>;
 }
 
 export function ComposeModal({
@@ -38,8 +40,11 @@ export function ComposeModal({
   knownContacts,
   onSend,
   onClose,
+  onSaveDraft,
+  onDiscardDraft,
 }: ComposeModalProps) {
   const [expanded, setExpanded] = useState(false);
+  const [closeSignal, setCloseSignal] = useState(0);
 
   if (!open) return null;
 
@@ -68,9 +73,9 @@ export function ComposeModal({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => setCloseSignal((n) => n + 1)}
             aria-label="Close compose"
-            title="Minimize / close (draft saved)"
+            title="Minimize / close (draft saved to Drafts)"
             className="p-1 rounded hover:bg-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -95,6 +100,9 @@ export function ComposeModal({
         fillHeight
         onSend={onSend}
         onCancel={onClose}
+        onSaveDraft={onSaveDraft}
+        onDiscardDraft={onDiscardDraft}
+        closeSignal={closeSignal}
       />
     </div>
   );

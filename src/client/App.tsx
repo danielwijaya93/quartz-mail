@@ -511,6 +511,8 @@ export function App() {
             client={app.client}
             knownContacts={knownContacts}
             onSend={app.handleSendEmail}
+            onSaveDraft={app.handleSaveDraft}
+            onDiscardDraft={app.handleDiscardDraft}
             onClose={() => setComposeOpen(false)}
           />
         </Suspense>

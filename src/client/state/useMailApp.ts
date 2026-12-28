@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailFull, Identity, Mailbox, ThreadSummary } from '../../shared/jmap-types.js';
 import { applyMailboxDelta, fetchBootstrap, isAbortError, JmapClient } from '../jmap/client.js';
-import { sendEmail, type ComposePayload } from '../jmap/compose.js';
+import { saveDraft, sendEmail, type ComposePayload } from '../jmap/compose.js';
 import {
   fetchConversation,
   fetchEmailBodies,
@@ -1095,6 +1095,25 @@ export function useMailApp() {
     [activeThreadId, client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected, showToast],
   );
 
+  const handleSaveDraft = useCallback(
+    async (payload: ComposePayload): Promise<string> => {
+      if (!client || !config) throw new Error('Not connected');
+      const draftId = await saveDraft(client, mailboxes, identities, config.accountEmail, payload);
+      refreshMailboxesIfSseDisconnected(client).catch(() => {});
+      return draftId;
+    },
+    [client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected],
+  );
+
+  const handleDiscardDraft = useCallback(
+    async (draftId: string): Promise<void> => {
+      if (!client) throw new Error('Not connected');
+      await client.updateEmails({}, [draftId]);
+      refreshMailboxesIfSseDisconnected(client).catch(() => {});
+    },
+    [client, refreshMailboxesIfSseDisconnected],
+  );
+
   return {
     loading,
     error,
@@ -1151,5 +1170,7 @@ export function useMailApp() {
     moveThreadsToInbox,
     trashThreads,
     handleSendEmail,
+    handleSaveDraft,
+    handleDiscardDraft,
   };
 }

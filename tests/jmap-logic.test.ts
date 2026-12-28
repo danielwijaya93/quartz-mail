@@ -4,6 +4,7 @@ import type { EmailFull, EmailMetadata, Mailbox, Thread } from '../src/shared/jm
 import { applyMailboxDelta, type JmapClient } from '../src/client/jmap/client.js';
 import {
   buildDraftAndSubmissionCalls,
+  buildDraftOnlyCalls,
   buildForwardContent,
   buildThreadingHeaders,
   computeReplyRecipients,
@@ -196,6 +197,33 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     expect(createDraft.attachments).toEqual([
       { blobId: 'blob-1', name: 'screen.png', type: 'image/png', disposition: 'attachment' },
     ]);
+  });
+
+  it('draft-only calls create a $draft in Drafts without any submission call', () => {
+    const calls = buildDraftOnlyCalls('acc1', { email: 'user@example.internal' }, 'mb-drafts', {
+      to: [{ email: 'quartz@example.internal' }],
+      subject: 'Unfinished',
+      markdownBody: 'still typing',
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('Email/set');
+    const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
+    expect(createDraft.mailboxIds).toEqual({ 'mb-drafts': true });
+    expect(createDraft.keywords).toEqual({ $draft: true, $seen: true });
+    expect(createDraft.subject).toBe('Unfinished');
+    expect(calls.some(([method]) => method === 'EmailSubmission/set')).toBe(false);
+  });
+
+  it('draft-only calls allow an empty recipient while composing', () => {
+    const calls = buildDraftOnlyCalls('acc1', { email: 'user@example.internal' }, 'mb-drafts', {
+      to: [],
+      subject: '',
+      markdownBody: 'body only so far',
+    });
+    const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
+    expect(createDraft.to).toEqual([]);
+    expect(createDraft.subject).toBe('');
   });
 });
 

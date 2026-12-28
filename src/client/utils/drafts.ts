@@ -5,6 +5,8 @@ export interface SavedDraft {
   cc: EmailAddress[];
   subject: string;
   body: string;
+  /** JMAP id of the server-side Drafts-mailbox copy, once saved. */
+  serverDraftId?: string;
   updatedAt: number;
 }
 
@@ -33,6 +35,9 @@ export function loadSavedDraft(key: string): SavedDraft | null {
       cc,
       subject,
       body,
+      ...(typeof parsed.serverDraftId === 'string' && parsed.serverDraftId
+        ? { serverDraftId: parsed.serverDraftId }
+        : {}),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
   } catch {

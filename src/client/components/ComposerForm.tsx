@@ -29,6 +29,12 @@ interface ComposerFormProps {
   fillHeight?: boolean;
   onSend: (payload: ComposePayload) => Promise<void>;
   onCancel: () => void;
+  /** Persist a server-side draft on close; returns the draft id. */
+  onSaveDraft?: (payload: ComposePayload) => Promise<string>;
+  /** Destroy a previously saved server draft (discard / emptied composer). */
+  onDiscardDraft?: (draftId: string) => Promise<void>;
+  /** Increment to request a save-then-close (the modal's X button). */
+  closeSignal?: number;
 }
 
 function normalizeInitialRecipients(
@@ -67,6 +73,9 @@ export function ComposerForm({
   fillHeight = false,
   onSend,
   onCancel,
+  onSaveDraft,
+  onDiscardDraft,
+  closeSignal = 0,
 }: ComposerFormProps) {
   const restoredDraft = useMemo(
     () => (draftKey && !skipRestoreDraft ? loadSavedDraft(draftKey) : null),
@@ -95,6 +104,10 @@ export function ComposerForm({
   const [subject, setSubject] = useState(() => initialSubject || restoredDraft?.subject || '');
   const [body, setBody] = useState(() => restoredDraft?.body || initialBody);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>(() => initialAttachments ?? []);
+  const [serverDraftId, setServerDraftId] = useState<string | undefined>(
+    () => replaceDraftId ?? restoredDraft?.serverDraftId ?? undefined,
+  );
+  const serverDraftIdRef = useRef<string | undefined>(replaceDraftId ?? restoredDraft?.serverDraftId ?? undefined);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -126,14 +139,15 @@ export function ComposerForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced auto-save draft to localStorage
+  // Debounced auto-save draft to localStorage (the cross-device copy is
+  // written to the Drafts mailbox on close — see handleSaveAndClose).
   useEffect(() => {
     if (!draftKey) return;
     const timer = setTimeout(() => {
-      saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body });
+      saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body, serverDraftId: serverDraftIdRef.current });
     }, 500);
     return () => clearTimeout(timer);
-  }, [body, ccList, draftKey, subject, toList]);
+  }, [body, ccList, draftKey, subject, toList, serverDraftId]);
 
   // Render sanitized Markdown preview on demand
   useEffect(() => {
@@ -204,7 +218,7 @@ export function ComposerForm({
         markdownBody: body,
         attachments,
         replyToEmail,
-        replaceDraftId,
+        replaceDraftId: serverDraftIdRef.current ?? replaceDraftId,
       });
       if (draftKey) clearSavedDraft(draftKey);
       onCancel();
@@ -221,8 +235,86 @@ export function ComposerForm({
       return;
     }
     if (draftKey) clearSavedDraft(draftKey);
+    const existingDraftId = serverDraftIdRef.current;
+    if (existingDraftId && onDiscardDraft) {
+      void onDiscardDraft(existingDraftId).catch(() => {});
+    }
     onCancel();
   };
+
+  const savingDraftRef = useRef(false);
+
+  // Close (modal X): flush localStorage immediately (the debounce timer would
+  // lose the last <500ms of typing on unmount), then persist/update the
+  // server-side Drafts copy before actually closing.
+  const handleSaveAndClose = async () => {
+    if (savingDraftRef.current || sending || uploading) return;
+    savingDraftRef.current = true;
+    try {
+      const { to: finalTo, cc: finalCc } = resolvePendingRef.current
+        ? resolvePendingRef.current()
+        : { to: toList, cc: ccList };
+      const isEmpty =
+        finalTo.length === 0 && finalCc.length === 0 && !subject.trim() && !body.trim() && attachments.length === 0;
+      if (isEmpty) {
+        if (draftKey) clearSavedDraft(draftKey);
+        const existingDraftId = serverDraftIdRef.current;
+        if (existingDraftId && onDiscardDraft) {
+          try {
+            await onDiscardDraft(existingDraftId);
+          } catch {
+            // Nothing left to save; closing anyway.
+          }
+        }
+        onCancel();
+        return;
+      }
+      if (draftKey) {
+        saveDraftToStorage(draftKey, {
+          to: finalTo,
+          cc: finalCc,
+          subject,
+          body,
+          serverDraftId: serverDraftIdRef.current,
+        });
+      }
+      if (onSaveDraft) {
+        try {
+          const savedId = await onSaveDraft({
+            to: finalTo,
+            cc: finalCc,
+            subject: subject.trim(),
+            markdownBody: body,
+            attachments,
+            replyToEmail,
+            replaceDraftId: serverDraftIdRef.current,
+          });
+          if (savedId) {
+            serverDraftIdRef.current = savedId;
+            setServerDraftId(savedId);
+            if (draftKey) {
+              saveDraftToStorage(draftKey, { to: finalTo, cc: finalCc, subject, body, serverDraftId: savedId });
+            }
+          }
+        } catch {
+          // Local copy is already saved; the server save retries on the next
+          // close or send. Closing anyway beats trapping the composer open.
+        }
+      }
+      onCancel();
+    } finally {
+      savingDraftRef.current = false;
+    }
+  };
+
+  const lastCloseSignalRef = useRef(closeSignal);
+  useEffect(() => {
+    if (!closeSignal || closeSignal === lastCloseSignalRef.current) return;
+    lastCloseSignalRef.current = closeSignal;
+    void handleSaveAndClose();
+    // handleSaveAndClose reads current state via closure on signal change only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [closeSignal]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {

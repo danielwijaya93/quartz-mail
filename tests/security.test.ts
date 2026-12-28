@@ -10,7 +10,7 @@ import {
 } from '../src/client/utils/sanitize.js';
 import { isAttachmentPreviewable, isTextCodePreviewable } from '../src/shared/mime.js';
 import { isAllowedTailnetUser } from '../src/server/auth.js';
-import { loadServerConfig, parseAllowedTailnetUsers, type ServerConfig } from '../src/server/config.js';
+import { loadServerConfig, parseAliases, parseAllowedTailnetUsers, type ServerConfig } from '../src/server/config.js';
 import { createApp } from '../src/server/index.js';
 import { limitUploadStream } from '../src/server/jmap-proxy.js';
 
@@ -30,6 +30,16 @@ function testConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     ...overrides,
   };
 }
+
+describe('default aliases', () => {
+  it('includes agy on the default domain so awaiting-reply badges fire for it', () => {
+    const aliases = parseAliases(undefined, 'user@example.internal', 'example.internal');
+    expect(aliases).toContainEqual(
+      expect.objectContaining({ shorthand: 'agy', email: 'agy@example.internal' }),
+    );
+    expect(aliases.map((a) => a.shorthand)).toEqual(['quartz', 'agy', 'macmini', 'me']);
+  });
+});
 
 describe('tailnet identity gate', () => {
   it('parses and normalises the allowed-users list', () => {
