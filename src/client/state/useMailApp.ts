@@ -49,6 +49,8 @@ export function useMailApp() {
   const [inboxThreadsSnapshot, setInboxThreadsSnapshot] = useState<ThreadSummary[]>([]);
   const [threadsTotal, setThreadsTotal] = useState(0);
   const [threadsLoading, setThreadsLoading] = useState(false);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [selectedThreadIds, setSelectedThreadIds] = useState<Set<string>>(new Set());
   const [focusedIndex, setFocusedIndex] = useState(0);
@@ -56,6 +58,7 @@ export function useMailApp() {
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [conversation, setConversation] = useState<EmailFull[]>([]);
   const [conversationLoading, setConversationLoading] = useState(false);
+  const [conversationError, setConversationError] = useState<string | null>(null);
   const [expandedEmailIds, setExpandedEmailIds] = useState<Set<string>>(new Set());
   const [loadingBodyIds, setLoadingBodyIds] = useState<Set<string>>(new Set());
 
@@ -190,6 +193,7 @@ export function useMailApp() {
       const seq = ++loadThreadsSeqRef.current;
 
       if (!silent) setThreadsLoading(true);
+      setThreadsError(null);
       try {
         const res = await fetchThreadList(
           c,
@@ -201,6 +205,7 @@ export function useMailApp() {
           controller.signal,
         );
         if (seq !== loadThreadsSeqRef.current) return;
+        setThreadsError(null);
         setThreads(res.threads);
         setThreadsTotal(res.total);
         if (res.queryState) queryStateRef.current = res.queryState;
@@ -212,7 +217,9 @@ export function useMailApp() {
         }
       } catch (err) {
         if (isAbortError(err) || seq !== loadThreadsSeqRef.current) return;
-        showToast(err instanceof Error ? err.message : 'Failed to load messages');
+        const message = err instanceof Error ? err.message : 'Failed to load messages';
+        setThreadsError(message);
+        showToast(message);
       } finally {
         if (!silent && seq === loadThreadsSeqRef.current) setThreadsLoading(false);
       }
@@ -223,6 +230,7 @@ export function useMailApp() {
   const loadMoreThreads = useCallback(async () => {
     if (!client || loadingMore || threads.length >= threadsTotal) return;
     setLoadingMore(true);
+    setLoadMoreError(null);
     try {
       const res = await fetchThreadList(
         client,
@@ -241,7 +249,9 @@ export function useMailApp() {
       if (res.emailState) emailStateRef.current = res.emailState;
     } catch (err) {
       if (!isAbortError(err)) {
-        showToast(err instanceof Error ? err.message : 'Failed to load more messages');
+        // Persistent inline error by the Load-more control; a fading toast
+        // alone left pagination looking broken with no retry affordance.
+        setLoadMoreError(err instanceof Error ? err.message : 'Failed to load more messages');
       }
     } finally {
       setLoadingMore(false);
@@ -256,6 +266,7 @@ export function useMailApp() {
       const seq = ++openThreadSeqRef.current;
 
       setActiveThreadId(threadId);
+      setConversationError(null);
       setConversationLoading(true);
       try {
         const { emails, expandedIds } = await fetchConversation(
@@ -266,6 +277,7 @@ export function useMailApp() {
           controller.signal,
         );
         if (seq !== openThreadSeqRef.current) return;
+        setConversationError(null);
         setConversation(emails);
         setExpandedEmailIds(expandedIds);
 
@@ -287,7 +299,9 @@ export function useMailApp() {
         }
       } catch (err) {
         if (isAbortError(err) || seq !== openThreadSeqRef.current) return;
-        showToast(err instanceof Error ? err.message : 'Failed to open thread');
+        const message = err instanceof Error ? err.message : 'Failed to open thread';
+        setConversationError(message);
+        showToast(message);
       } finally {
         if (seq === openThreadSeqRef.current) setConversationLoading(false);
       }
@@ -302,6 +316,11 @@ export function useMailApp() {
     },
     [client, openThreadWithClient],
   );
+
+  const retryOpenThread = useCallback(() => {
+    const threadId = activeThreadIdRef.current;
+    if (threadId) void openThread(threadId);
+  }, [openThread]);
 
   const toggleExpandMessage = useCallback(
     async (emailId: string) => {
@@ -712,6 +731,13 @@ export function useMailApp() {
     if (client && nav) loadThreads(client, nav, mailboxes, onlyUnread, next, false, searchQuery);
   }, [client, loadThreads, mailboxes, nav, onlyAttachments, onlyUnread, searchQuery]);
 
+  const clearFilters = useCallback(() => {
+    if (!onlyUnread && !onlyAttachments) return;
+    setOnlyUnread(false);
+    setOnlyAttachments(false);
+    if (client && nav) loadThreads(client, nav, mailboxes, false, false, false, searchQuery);
+  }, [client, loadThreads, mailboxes, nav, onlyAttachments, onlyUnread, searchQuery]);
+
   const manualRefresh = useCallback(async () => {
     if (!client) return;
     memberCacheRef.current.clear();
@@ -1085,6 +1111,8 @@ export function useMailApp() {
     threads,
     threadsTotal,
     threadsLoading,
+    threadsError,
+    loadMoreError,
     loadingMore,
     loadMoreThreads,
     unreadCountByContact,
@@ -1096,6 +1124,8 @@ export function useMailApp() {
     setActiveThreadId,
     conversation,
     conversationLoading,
+    conversationError,
+    retryOpenThread,
     expandedEmailIds,
     loadingBodyIds,
     pendingPermanentDelete,
@@ -1108,6 +1138,7 @@ export function useMailApp() {
     navigateTo,
     toggleUnreadFilter,
     toggleAttachmentsFilter,
+    clearFilters,
     manualRefresh,
     openThread,
     toggleExpandMessage,

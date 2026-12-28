@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -24,6 +25,7 @@ import {
   type UploadedAttachment,
 } from '../jmap/compose.js';
 import { getAwaitingReplyAlias } from '../utils/contacts.js';
+import { getConversationPlaceholder } from '../utils/listState.js';
 import { ComposerForm } from './ComposerForm.js';
 import { MessageCard } from './MessageCard.js';
 
@@ -32,6 +34,8 @@ interface ThreadViewProps {
   currentRole: string | null;
   emails: EmailFull[];
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   config: ClientConfig;
   client: JmapClient;
   mailboxes: Mailbox[];
@@ -66,6 +70,8 @@ export function ThreadView({
   currentRole,
   emails,
   loading,
+  error = null,
+  onRetry,
   config,
   client,
   mailboxes,
@@ -249,8 +255,31 @@ export function ThreadView({
 
       {/* Scrollable conversation body */}
       <div className="flex-1 overflow-y-auto">
-        {loading && emails.length === 0 ? (
+        {getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'loading' ? (
           <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversation…</div>
+        ) : getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'error' ? (
+          <div role="alert" className="p-12 flex flex-col items-center gap-3 text-center">
+            <AlertTriangle className="w-6 h-6 text-[var(--danger)]" aria-hidden="true" />
+            <p className="text-sm font-medium text-[var(--fg)]">Couldn’t load this conversation</p>
+            <p className="text-sm text-[var(--fg-muted)] max-w-md break-words">{error}</p>
+            <div className="flex flex-wrap justify-center gap-2">
+              {onRetry && (
+                <button type="button" onClick={onRetry} className="px-4 py-2 rounded-lg bg-[var(--accent)] text-white text-sm font-medium cursor-pointer hover:brightness-110">
+                  Retry
+                </button>
+              )}
+              <button type="button" onClick={onBack} className="px-4 py-2 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] cursor-pointer">
+                Back to list
+              </button>
+            </div>
+          </div>
+        ) : getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'empty' ? (
+          <div className="p-12 flex flex-col items-center gap-3 text-center">
+            <p className="text-sm text-[var(--fg-muted)]">This conversation has no messages to show.</p>
+            <button type="button" onClick={onBack} className="px-4 py-2 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] cursor-pointer">
+              Back to list
+            </button>
+          </div>
         ) : (
           <div className="max-w-4xl mx-auto pb-16">
             {/* Subject Header + Mailbox chips */}
