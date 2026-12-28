@@ -248,7 +248,11 @@ export function ComposerForm({
   // lose the last <500ms of typing on unmount), then persist/update the
   // server-side Drafts copy before actually closing.
   const handleSaveAndClose = async () => {
-    if (savingDraftRef.current || sending || uploading) return;
+    if (uploading) {
+      setError('Wait for attachment upload to finish before closing.');
+      return;
+    }
+    if (savingDraftRef.current || sending) return;
     savingDraftRef.current = true;
     try {
       const { to: finalTo, cc: finalCc } = resolvePendingRef.current

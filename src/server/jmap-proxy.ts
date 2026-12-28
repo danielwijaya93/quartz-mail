@@ -71,54 +71,9 @@ export function isValidPathToken(token: string): boolean {
   return SAFE_ID_RE.test(token);
 }
 
-interface ParsedInternalBase {
-  protocol: string;
-  hostname: string;
-  port: string;
-  origin: string;
-}
-
-// internalBase is a single fixed config value for the process lifetime, but
-// rewriteUpstreamToInternal used to re-parse it (new URL) on every JMAP
-// request. Cache the parsed parts; bounded so stray values cannot grow it.
-const internalBaseCache = new Map<string, ParsedInternalBase>();
-const RELATIVE_URL_SAFE_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%\/\?#\[\]]+$/;
-
-function parseInternalBase(internalBase: string): ParsedInternalBase {
-  const cached = internalBaseCache.get(internalBase);
-  if (cached) return cached;
-  const url = new URL(internalBase);
-  const parsed: ParsedInternalBase = {
-    protocol: url.protocol,
-    hostname: url.hostname,
-    port: url.port,
-    origin: url.origin,
-  };
-  if (internalBaseCache.size >= 16) internalBaseCache.clear();
-  internalBaseCache.set(internalBase, parsed);
-  return parsed;
-}
-
 export function rewriteUpstreamToInternal(urlStr: string, internalBase: string): string {
-  let internal: ParsedInternalBase;
   try {
-    internal = parseInternalBase(internalBase);
-  } catch {
-    return `${internalBase}${urlStr.startsWith('/') ? '' : '/'}${urlStr}`;
-  }
-  // Fast path for absolute-path references (the common expanded-template
-  // shape): origin + path is exactly what URL resolution would produce,
-  // provided no dot-segments/encoding-sensitive characters are present.
-  // Anything else falls through to full URL parsing below.
-  if (
-    urlStr.startsWith('/') &&
-    !urlStr.startsWith('//') &&
-    !urlStr.includes('..') &&
-    RELATIVE_URL_SAFE_RE.test(urlStr)
-  ) {
-    return internal.origin + urlStr;
-  }
-  try {
+    const internal = new URL(internalBase);
     const parsed = new URL(urlStr, internalBase);
     parsed.protocol = internal.protocol;
     parsed.hostname = internal.hostname;

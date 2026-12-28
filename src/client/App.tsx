@@ -455,6 +455,8 @@ export function App() {
               onLoadFullBody={app.loadFullMessageBody}
               onEditDraft={handleEditDraft}
               onSend={app.handleSendEmail}
+              onSaveDraft={app.handleSaveDraft}
+              onDiscardDraft={app.handleDiscardDraft}
               onPreviewAttachment={setPreviewAttachment}
               onNotify={(msg) => app.showToast(msg)}
             />

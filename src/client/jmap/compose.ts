@@ -234,6 +234,7 @@ export function buildDraftOnlyCalls(
   draftsMailboxId: string,
   payload: ComposePayload,
   renderedHtml?: string,
+  replaceDraftId?: string,
 ): [string, Record<string, unknown>, string][] {
   return [
     [
@@ -241,6 +242,7 @@ export function buildDraftOnlyCalls(
       {
         accountId,
         create: { draft: buildDraftEmailObject(from, draftsMailboxId, payload, renderedHtml) },
+        ...(replaceDraftId ? { destroy: [replaceDraftId] } : {}),
       },
       'e',
     ],
@@ -417,15 +419,12 @@ export async function saveDraft(
 
   const from: EmailAddress = { name: identity.name || undefined, email: identity.email };
   const htmlBody = await renderMarkdownToEmailHtml(payload.markdownBody);
-  const draftObject = buildDraftEmailObject(from, draftsId, payload, htmlBody);
 
-  if (payload.replaceDraftId) {
-    await client.updateEmails({ [payload.replaceDraftId]: draftObject });
-    return payload.replaceDraftId;
-  }
-
+  // RFC 8621 §4.6: Email objects are immutable except mailboxIds/keywords, so
+  // editing an existing server draft must create a replacement and destroy the
+  // prior draft ID in one Email/set call rather than calling `update`.
   const res = await client.call(
-    buildDraftOnlyCalls(client.accountId, from, draftsId, payload, htmlBody),
+    buildDraftOnlyCalls(client.accountId, from, draftsId, payload, htmlBody, payload.replaceDraftId),
     [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION],
     undefined,
     undefined,

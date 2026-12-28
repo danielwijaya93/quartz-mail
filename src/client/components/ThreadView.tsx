@@ -59,6 +59,8 @@ interface ThreadViewProps {
   onLoadFullBody: (emailId: string) => void;
   onEditDraft: (email: EmailFull) => void;
   onSend: (payload: ComposePayload) => Promise<void>;
+  onSaveDraft?: (payload: ComposePayload) => Promise<string>;
+  onDiscardDraft?: (draftId: string) => Promise<void>;
   onPreviewAttachment: (att: EmailBodyPart) => void;
   onNotify: (msg: string) => void;
 }
@@ -95,6 +97,8 @@ export function ThreadView({
   onLoadFullBody,
   onEditDraft,
   onSend,
+  onSaveDraft,
+  onDiscardDraft,
   onPreviewAttachment,
   onNotify,
 }: ThreadViewProps) {
@@ -128,6 +132,11 @@ export function ThreadView({
   const latestNonDraft = [...emails].reverse().find((e) => !e.keywords['$draft']);
   const subject = emails[0]?.subject?.trim() || '(no subject)';
   const allExpanded = emails.length > 0 && emails.every((e) => expandedIds.has(e.id));
+  const conversationPlaceholder = getConversationPlaceholder({
+    loading,
+    error,
+    hasEmails: emails.length > 0,
+  });
   const awaitingAlias = latestNonDraft
     ? getAwaitingReplyAlias(latestNonDraft.from, latestNonDraft.to, config)
     : null;
@@ -255,9 +264,9 @@ export function ThreadView({
 
       {/* Scrollable conversation body */}
       <div className="flex-1 overflow-y-auto">
-        {getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'loading' ? (
+        {conversationPlaceholder === 'loading' ? (
           <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversation…</div>
-        ) : getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'error' ? (
+        ) : conversationPlaceholder === 'error' ? (
           <div role="alert" className="p-12 flex flex-col items-center gap-3 text-center">
             <AlertTriangle className="w-6 h-6 text-[var(--danger)]" aria-hidden="true" />
             <p className="text-sm font-medium text-[var(--fg)]">Couldn’t load this conversation</p>
@@ -273,7 +282,7 @@ export function ThreadView({
               </button>
             </div>
           </div>
-        ) : getConversationPlaceholder({ loading, error, hasEmails: emails.length > 0 }) === 'empty' ? (
+        ) : conversationPlaceholder === 'empty' ? (
           <div className="p-12 flex flex-col items-center gap-3 text-center">
             <p className="text-sm text-[var(--fg-muted)]">This conversation has no messages to show.</p>
             <button type="button" onClick={onBack} className="px-4 py-2 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-hover)] text-sm font-medium text-[var(--fg)] cursor-pointer">
@@ -382,6 +391,8 @@ export function ThreadView({
                         hideSubject={replyState.mode !== 'forward'}
                         autoFocusBody={replyState.mode !== 'forward'}
                         onSend={onSend}
+                        onSaveDraft={onSaveDraft}
+                        onDiscardDraft={onDiscardDraft}
                         onCancel={() => setReplyState(null)}
                       />
                     );

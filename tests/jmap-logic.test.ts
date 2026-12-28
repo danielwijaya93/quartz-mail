@@ -224,6 +224,28 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
     expect(createDraft.to).toEqual([]);
     expect(createDraft.subject).toBe('');
+    expect(calls[0]![1].destroy).toBeUndefined();
+  });
+
+  it('draft-only calls replace an existing draft via create + destroy (RFC 8621 immutability)', () => {
+    const calls = buildDraftOnlyCalls(
+      'acc1',
+      { email: 'user@example.internal' },
+      'mb-drafts',
+      {
+        to: [{ email: 'quartz@example.internal' }],
+        subject: 'Edited',
+        markdownBody: 'updated body',
+      },
+      undefined,
+      'old-draft-1',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('Email/set');
+    expect(calls[0]![1].update).toBeUndefined();
+    expect(calls[0]![1].destroy).toEqual(['old-draft-1']);
+    const createDraft = (calls[0]![1].create as Record<string, Record<string, unknown>>).draft!;
+    expect(createDraft.subject).toBe('Edited');
   });
 });
 

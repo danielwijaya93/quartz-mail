@@ -41,8 +41,9 @@ describe('BFF JMAP proxy security & URL rewriting', () => {
     expect(rewriteUpstreamToInternal('/jmap/download/A1/B2/report%201.pdf?type=application%2Fpdf', base)).toBe(
       `${base}/jmap/download/A1/B2/report%201.pdf?type=application%2Fpdf`,
     );
-    // Dot-segments must still normalize via URL parsing, not the fast path
+    // Dot-segments must normalize via URL parsing
     expect(rewriteUpstreamToInternal('/jmap/../session', base)).toBe(`${base}/session`);
+    expect(rewriteUpstreamToInternal('/jmap/./api', base)).toBe(`${base}/jmap/api`);
     // Protocol-relative must not be treated as an internal absolute path
     expect(rewriteUpstreamToInternal('//evil.example/jmap/api', base)).toBe('http://evil.example/jmap/api'.replace('evil.example', '127.0.0.1:8080'));
     // Spaces fall back to URL parsing (percent-encoded)

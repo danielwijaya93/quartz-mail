@@ -265,7 +265,9 @@ export function useMailApp() {
       openThreadAbortRef.current = controller;
       const seq = ++openThreadSeqRef.current;
 
+      const switchingThread = activeThreadIdRef.current !== threadId;
       setActiveThreadId(threadId);
+      if (switchingThread) setConversation([]);
       setConversationError(null);
       setConversationLoading(true);
       try {
