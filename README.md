@@ -8,7 +8,29 @@ A fast, modern, Gmail-style webmail client for **Stalwart (RFC 8620 / RFC 8621 J
 - **Sandboxed HTML rendering:** DOMPurify + no-script sandboxed `<iframe>` (`ResizeObserver` auto-sizing), `cid:` inline image resolution, remote-image blocking with opt-in toggle, and attachment preview `<dialog>`.
 - **Markdown-first composer:** Sends proper `multipart/alternative` (`text/plain` + `text/html`) via RFC 8621 `drafts` → `EmailSubmission/set`, with shorthand recipient expansion and drag/drop/paste attachments.
 - **Real-time SSE updates** via Stalwart's `eventSourceUrl` with automatic reconnect and `visibilitychange` resync.
-- **Light & dark mode** (follows OS preference with manual override toggle) + Gmail keyboard shortcuts (`?` for cheat sheet).
+- **Light & dark mode** (follows OS preference with manual override toggle), desktop notifications, unread tab badge, and Gmail keyboard shortcuts (`?` for cheat sheet).
+
+## Install / Upgrade
+
+Install or upgrade the standalone binary (auto-detects `linux-x64`, `linux-arm64`, `darwin-arm64`, verifies `SHA256SUMS.txt`, and restarts `quartz-mail.service` if running):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/danielwijaya93/quartz-mail/main/install.sh | sudo sh
+```
+
+<details>
+<summary>Manual checksum-verified install (without piping to sh)</summary>
+
+```bash
+cd "$(mktemp -d)"
+curl -fsSLO https://github.com/danielwijaya93/quartz-mail/releases/latest/download/quartz-mail-linux-x64
+curl -fsSLO https://github.com/danielwijaya93/quartz-mail/releases/latest/download/SHA256SUMS.txt
+grep ' quartz-mail-linux-x64$' SHA256SUMS.txt | sha256sum -c -
+sudo install -m 0755 quartz-mail-linux-x64 /usr/local/bin/quartz-mail
+sudo systemctl restart quartz-mail.service
+```
+
+</details>
 
 ## Development
 
