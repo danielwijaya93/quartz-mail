@@ -32,12 +32,22 @@ function testConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
 }
 
 describe('default aliases', () => {
-  it('includes agy on the default domain so awaiting-reply badges fire for it', () => {
+  it('defaults to only quartz and me without inventing unprovisioned remote nodes', () => {
     const aliases = parseAliases(undefined, 'user@example.internal', 'example.internal');
-    expect(aliases).toContainEqual(
-      expect.objectContaining({ shorthand: 'agy', email: 'agy@example.internal' }),
+    expect(aliases.map((a) => a.shorthand)).toEqual(['quartz', 'me']);
+  });
+
+  it('parses comma-separated aliases and applies known labels/colors', () => {
+    const aliases = parseAliases(
+      'quartz:quartz@example.internal,agy:agy@example.internal,me:user@example.internal',
+      'user@example.internal',
+      'example.internal',
     );
-    expect(aliases.map((a) => a.shorthand)).toEqual(['quartz', 'agy', 'macmini', 'me']);
+    expect(aliases).toEqual([
+      { shorthand: 'quartz', email: 'quartz@example.internal', label: 'Quartz', color: '#6366f1' },
+      { shorthand: 'agy', email: 'agy@example.internal', label: 'Agy', color: '#f59e0b' },
+      { shorthand: 'me', email: 'user@example.internal', label: 'me', color: '#10b981' },
+    ]);
   });
 });
 

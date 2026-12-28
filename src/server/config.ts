@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ContactAlias } from '../shared/config-types.js';
 
-export const APP_VERSION = '0.3.1';
+export const APP_VERSION = '0.3.2';
 
 export interface ServerConfig {
   port: number;
@@ -20,10 +20,15 @@ export interface ServerConfig {
 
 const DEFAULT_ALIASES: ContactAlias[] = [
   { shorthand: 'quartz', email: 'quartz@example.com', label: 'Quartz', color: '#6366f1' },
-  { shorthand: 'agy', email: 'agy@example.com', label: 'Agy', color: '#f59e0b' },
-  { shorthand: 'macmini', email: 'macmini@example.com', label: 'Mac Mini', color: '#0ea5e9' },
   { shorthand: 'me', email: 'user@example.com', label: 'me', color: '#10b981' },
 ];
+
+const KNOWN_ALIAS_STYLES: Record<string, { label: string; color: string }> = {
+  quartz: { label: 'Quartz', color: '#6366f1' },
+  agy: { label: 'Agy', color: '#f59e0b' },
+  macmini: { label: 'Mac Mini', color: '#0ea5e9' },
+  me: { label: 'me', color: '#10b981' },
+};
 
 export const TAILNET_USER_HEADER = 'tailscale-user-login';
 
@@ -72,7 +77,13 @@ export function parseAliases(raw: string | undefined, accountEmail: string, defa
         const [shortRaw, emailRaw] = pair.split(':');
         const shorthand = (shortRaw ?? '').trim().toLowerCase();
         const email = (emailRaw ?? `${shorthand}@${defaultDomain}`).trim().toLowerCase();
-        return { shorthand, email, label: shorthand };
+        const style = KNOWN_ALIAS_STYLES[shorthand];
+        return {
+          shorthand,
+          email,
+          label: style?.label ?? shorthand,
+          ...(style?.color ? { color: style.color } : {}),
+        };
       })
       .filter((a) => a.shorthand.length > 0);
   }
