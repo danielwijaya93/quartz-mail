@@ -14,6 +14,7 @@ import type { ClientConfig } from '../../shared/config-types.js';
 import type { ThreadSummary } from '../../shared/jmap-types.js';
 import { getAwaitingReplyAlias, resolveDisplayContact } from '../utils/contacts.js';
 import { cleanPreviewSnippet, formatListTime } from '../utils/format.js';
+import { getListPlaceholder } from '../utils/listState.js';
 
 interface ThreadRowProps {
   thread: ThreadSummary;
@@ -280,6 +281,8 @@ interface ThreadListProps {
   total: number;
   loading: boolean;
   loadingMore: boolean;
+  error?: string | null;
+  loadMoreError?: string | null;
   config: ClientConfig;
   selectedIds: Set<string>;
   focusedIndex: number;
@@ -298,6 +301,8 @@ interface ThreadListProps {
   onToggleAttachmentsFilter: () => void;
   onRefresh: () => void;
   onLoadMore: () => void;
+  onClearSearch?: () => void;
+  onClearFilters?: () => void;
 }
 
 export function ThreadList({
@@ -308,6 +313,8 @@ export function ThreadList({
   total,
   loading,
   loadingMore,
+  error = null,
+  loadMoreError = null,
   config,
   selectedIds,
   focusedIndex,
@@ -326,7 +333,17 @@ export function ThreadList({
   onToggleAttachmentsFilter,
   onRefresh,
   onLoadMore,
+  onClearSearch,
+  onClearFilters,
 }: ThreadListProps) {
+  const placeholder = getListPlaceholder({
+    loading,
+    error,
+    hasThreads: threads.length > 0,
+    searchQuery,
+    onlyUnread,
+    onlyAttachments,
+  });
   const allSelected = threads.length > 0 && selectedIds.size === threads.length;
   const selectedList = [...selectedIds];
   const canArchive = hasArchiveMailbox && currentRole !== 'archive';
@@ -358,6 +375,72 @@ export function ThreadList({
     },
     [onFocusIndex, onOpenThread],
   );
+
+  const secondaryBtn =
+    'px-3 py-1.5 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg)] cursor-pointer transition-colors';
+  const primaryBtn =
+    'px-3 py-1.5 rounded-full bg-[var(--accent)] hover:brightness-110 text-xs font-medium text-white cursor-pointer transition-colors';
+
+  const placeholderNode =
+    placeholder === 'loading' ? (
+      <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversations…</div>
+    ) : placeholder === 'error' ? (
+      <div role="alert" className="p-12 flex flex-col items-center gap-3 text-center">
+        <p className="text-sm font-medium text-[var(--fg)]">Couldn’t load conversations</p>
+        <p className="text-sm text-[var(--fg-muted)] max-w-md break-words">{error}</p>
+        <button type="button" onClick={onRefresh} className={primaryBtn}>
+          Retry
+        </button>
+      </div>
+    ) : placeholder === 'search' || placeholder === 'search-filtered' ? (
+      <div className="p-12 flex flex-col items-center gap-3 text-center">
+        <p className="text-sm text-[var(--fg-muted)]">
+          No conversations matching “{searchQuery.trim()}”.
+          {placeholder === 'search-filtered' ? ' Filters may also be hiding results.' : ' Try different words.'}
+        </p>
+        <div className="flex flex-wrap justify-center gap-2">
+          {onClearSearch && (
+            <button type="button" onClick={onClearSearch} className={primaryBtn}>
+              Clear search
+            </button>
+          )}
+          {placeholder === 'search-filtered' && onClearFilters && (
+            <button type="button" onClick={onClearFilters} className={secondaryBtn}>
+              Clear filters
+            </button>
+          )}
+        </div>
+      </div>
+    ) : placeholder === 'filtered' ? (
+      <div className="p-12 flex flex-col items-center gap-3 text-center">
+        <p className="text-sm text-[var(--fg-muted)]">
+          No conversations match the active filters
+          {onlyUnread && onlyAttachments ? ' (Unread + Attachments)' : onlyUnread ? ' (Unread)' : ' (Attachments)'}.
+        </p>
+        {onClearFilters && (
+          <button type="button" onClick={onClearFilters} className={primaryBtn}>
+            Clear filters
+          </button>
+        )}
+      </div>
+    ) : placeholder === 'empty' ? (
+      <div className="p-12 flex flex-col items-center gap-3 text-center">
+        <p className="text-sm text-[var(--fg-muted)]">
+          {currentRole === 'inbox'
+            ? 'You’re all caught up. New mail will appear here.'
+            : currentRole === 'trash'
+              ? 'Trash is empty.'
+              : currentRole === 'drafts'
+                ? 'No drafts saved yet.'
+                : currentRole === 'sent'
+                  ? 'Nothing sent yet.'
+                  : 'No conversations here.'}
+        </p>
+        <button type="button" onClick={onRefresh} className={secondaryBtn}>
+          Refresh
+        </button>
+      </div>
+    ) : null;
 
   return (
     <div className="flex flex-col h-full bg-[var(--surface)]">
@@ -466,15 +549,18 @@ export function ThreadList({
         </div>
       </div>
 
+      {error && threads.length > 0 && (
+        <div role="alert" className="px-4 py-2 flex items-center gap-3 border-b border-[var(--border)] bg-[var(--surface)] text-xs text-[var(--fg-muted)]">
+          <span className="flex-1 min-w-0 truncate">Couldn’t refresh — showing last loaded conversations.</span>
+          <button type="button" onClick={onRefresh} className={`${primaryBtn} shrink-0`}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Thread rows */}
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
-        {loading && threads.length === 0 ? (
-          <div className="p-12 text-center text-sm text-[var(--fg-muted)]">Loading conversations…</div>
-        ) : threads.length === 0 ? (
-          <div className="p-12 text-center text-sm text-[var(--fg-muted)]">
-            {searchQuery.trim() ? `No conversations matching "${searchQuery.trim()}".` : 'No conversations here.'}
-          </div>
-        ) : (
+        {placeholderNode ?? (
           <>
             {threads.map((thread, idx) => (
               <ThreadRow
@@ -495,6 +581,19 @@ export function ThreadList({
                 onMarkRead={onMarkRead}
               />
             ))}
+            {loadMoreError && (
+              <div role="alert" className="py-3 px-4 flex flex-col items-center gap-2 bg-[var(--surface)] text-center">
+                <span className="text-xs text-[var(--danger)] break-words max-w-md">{loadMoreError}</span>
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="px-3 py-1.5 rounded-full border border-[var(--border)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--fg)] disabled:opacity-50 cursor-pointer transition-colors"
+                >
+                  Retry loading more
+                </button>
+              </div>
+            )}
             {remaining > 0 && (
               <div className="py-4 flex justify-center bg-[var(--surface)]">
                 <button

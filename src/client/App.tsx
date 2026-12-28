@@ -420,6 +420,8 @@ export function App() {
               currentRole={currentRole}
               emails={app.conversation}
               loading={app.conversationLoading}
+              error={app.conversationError}
+              onRetry={app.retryOpenThread}
               config={app.config}
               client={app.client}
               mailboxes={app.mailboxes}
@@ -465,6 +467,8 @@ export function App() {
               total={app.threadsTotal}
               loading={app.threadsLoading}
               loadingMore={app.loadingMore}
+              error={app.threadsError}
+              loadMoreError={app.loadMoreError}
               config={app.config}
               selectedIds={app.selectedThreadIds}
               focusedIndex={app.focusedIndex}
@@ -483,6 +487,8 @@ export function App() {
               onToggleAttachmentsFilter={app.toggleAttachmentsFilter}
               onRefresh={app.manualRefresh}
               onLoadMore={app.loadMoreThreads}
+              onClearSearch={handleClearSearch}
+              onClearFilters={app.clearFilters}
             />
           )}
         </main>

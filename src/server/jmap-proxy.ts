@@ -41,6 +41,14 @@ export async function readBoundedBody(req: Request, maxBytes: number): Promise<U
   } finally {
     reader.releaseLock();
   }
+  // Single-chunk fast path: most JMAP API calls arrive in one chunk, so
+  // skip the combine copy when the chunk already exactly fills its buffer.
+  if (chunks.length === 1) {
+    const only = chunks[0]!;
+    if (only.byteOffset === 0 && only.buffer.byteLength === only.byteLength) {
+      return only as Uint8Array<ArrayBuffer>;
+    }
+  }
   const combined = new Uint8Array(new ArrayBuffer(total));
   let offset = 0;
   for (const chunk of chunks) {
@@ -53,6 +61,8 @@ export async function readBoundedBody(req: Request, maxBytes: number): Promise<U
 interface UpstreamSessionCache {
   raw: JmapSession;
   fetchedAt: number;
+  /** session.apiUrl rewritten to the internal base once at discovery time. */
+  apiUrlInternal: string;
 }
 
 export function isValidPathToken(token: string): boolean {
@@ -61,10 +71,55 @@ export function isValidPathToken(token: string): boolean {
   return SAFE_ID_RE.test(token);
 }
 
+interface ParsedInternalBase {
+  protocol: string;
+  hostname: string;
+  port: string;
+  origin: string;
+}
+
+// internalBase is a single fixed config value for the process lifetime, but
+// rewriteUpstreamToInternal used to re-parse it (new URL) on every JMAP
+// request. Cache the parsed parts; bounded so stray values cannot grow it.
+const internalBaseCache = new Map<string, ParsedInternalBase>();
+const RELATIVE_URL_SAFE_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%\/\?#\[\]]+$/;
+
+function parseInternalBase(internalBase: string): ParsedInternalBase {
+  const cached = internalBaseCache.get(internalBase);
+  if (cached) return cached;
+  const url = new URL(internalBase);
+  const parsed: ParsedInternalBase = {
+    protocol: url.protocol,
+    hostname: url.hostname,
+    port: url.port,
+    origin: url.origin,
+  };
+  if (internalBaseCache.size >= 16) internalBaseCache.clear();
+  internalBaseCache.set(internalBase, parsed);
+  return parsed;
+}
+
 export function rewriteUpstreamToInternal(urlStr: string, internalBase: string): string {
-  const internal = new URL(internalBase);
+  let internal: ParsedInternalBase;
   try {
-    const parsed = new URL(urlStr, internal);
+    internal = parseInternalBase(internalBase);
+  } catch {
+    return `${internalBase}${urlStr.startsWith('/') ? '' : '/'}${urlStr}`;
+  }
+  // Fast path for absolute-path references (the common expanded-template
+  // shape): origin + path is exactly what URL resolution would produce,
+  // provided no dot-segments/encoding-sensitive characters are present.
+  // Anything else falls through to full URL parsing below.
+  if (
+    urlStr.startsWith('/') &&
+    !urlStr.startsWith('//') &&
+    !urlStr.includes('..') &&
+    RELATIVE_URL_SAFE_RE.test(urlStr)
+  ) {
+    return internal.origin + urlStr;
+  }
+  try {
+    const parsed = new URL(urlStr, internalBase);
     parsed.protocol = internal.protocol;
     parsed.hostname = internal.hostname;
     parsed.port = internal.port;
@@ -170,7 +225,7 @@ export function limitUploadStream(
 export function createJmapProxyRoutes(config: ServerConfig): Hono {
   const app = new Hono();
   let sessionCache: UpstreamSessionCache | null = null;
-  let inFlightSession: Promise<JmapSession> | null = null;
+  let inFlightSession: Promise<UpstreamSessionCache> | null = null;
 
   function invalidateSessionCacheOnError(status: number): void {
     if (status === 401 || status >= 500) {
@@ -178,10 +233,13 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
     }
   }
 
-  async function getUpstreamSession(authHeader: string, forceRefresh = false): Promise<JmapSession> {
+  async function getUpstreamSession(
+    authHeader: string,
+    forceRefresh = false,
+  ): Promise<UpstreamSessionCache> {
     const now = Date.now();
     if (!forceRefresh && sessionCache && now - sessionCache.fetchedAt < 5 * 60_000) {
-      return sessionCache.raw;
+      return sessionCache;
     }
 
     if (!forceRefresh && inFlightSession) {
@@ -208,8 +266,12 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       }
 
       const data = (await res.json()) as JmapSession;
-      sessionCache = { raw: data, fetchedAt: Date.now() };
-      return data;
+      sessionCache = {
+        raw: data,
+        fetchedAt: Date.now(),
+        apiUrlInternal: rewriteUpstreamToInternal(data.apiUrl, config.stalwartInternalUrl),
+      };
+      return sessionCache!;
     })();
 
     inFlightSession = fetchPromise;
@@ -226,7 +288,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
   app.get('/bootstrap', async (c) => {
     try {
       const authHeader = getUpstreamAuthHeader(c, config);
-      const rawSession = await getUpstreamSession(authHeader);
+      const rawSession = (await getUpstreamSession(authHeader)).raw;
       const payload: BootstrapResponse = {
         config: {
           accountEmail: config.jmapUsername,
@@ -249,7 +311,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       const rawBody = await readBoundedBody(c.req.raw, MAX_API_REQUEST_BYTES);
       const authHeader = getUpstreamAuthHeader(c, config);
       const session = await getUpstreamSession(authHeader);
-      const upstreamUrl = rewriteUpstreamToInternal(session.apiUrl, config.stalwartInternalUrl);
+      const upstreamUrl = session.apiUrlInternal;
 
       const res = await fetch(upstreamUrl, {
         method: 'POST',
@@ -290,14 +352,14 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       const authHeader = getUpstreamAuthHeader(c, config);
       const session = await getUpstreamSession(authHeader);
 
-      const coreCaps = session.capabilities['urn:ietf:params:jmap:core'] as { maxSizeUpload?: number } | undefined;
+      const coreCaps = session.raw.capabilities['urn:ietf:params:jmap:core'] as { maxSizeUpload?: number } | undefined;
       const maxSizeUpload = coreCaps?.maxSizeUpload ?? 50 * 1024 * 1024;
       const contentLength = Number.parseInt(c.req.header('content-length') ?? '0', 10);
       if (contentLength > maxSizeUpload) {
         return c.json({ error: `Attachment exceeds max upload size (${maxSizeUpload} bytes)` }, 413);
       }
 
-      const expanded = expandUrlTemplate(session.uploadUrl, { accountId });
+      const expanded = expandUrlTemplate(session.raw.uploadUrl, { accountId });
       const upstreamUrl = rewriteUpstreamToInternal(expanded, config.stalwartInternalUrl);
 
       // Enforce the size cap on the actual stream, not just the optional
@@ -346,7 +408,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       const requestedType = c.req.query('type') || 'application/octet-stream';
       const forceDownload = c.req.query('download') === '1';
 
-      const expanded = expandUrlTemplate(session.downloadUrl, {
+      const expanded = expandUrlTemplate(session.raw.downloadUrl, {
         accountId,
         blobId,
         name,
@@ -401,7 +463,7 @@ export function createJmapProxyRoutes(config: ServerConfig): Hono {
       const closeafter = c.req.query('closeafter') || 'no';
       const ping = c.req.query('ping') || '30';
 
-      const expanded = expandUrlTemplate(session.eventSourceUrl, { types, closeafter, ping });
+      const expanded = expandUrlTemplate(session.raw.eventSourceUrl, { types, closeafter, ping });
       const upstreamUrl = rewriteUpstreamToInternal(expanded, config.stalwartInternalUrl);
 
       const res = await fetch(upstreamUrl, {
