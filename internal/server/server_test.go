@@ -1,0 +1,517 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+func testConfig(overrides ...func(*ServerConfig)) ServerConfig {
+	cfg := ServerConfig{
+		Port:                8505,
+		Host:                "127.0.0.1",
+		BasePath:            "/mail",
+		StalwartInternalURL: "http://127.0.0.1:9",
+		JmapUsername:        "user@example.com",
+		JmapPassword:        "test-password",
+		AllowedTailnetUsers: []string{"owner@example.com"},
+		TailnetUserHeader:   TailnetUserHeader,
+		DefaultDomain:       "example.com",
+		Aliases:             []ContactAlias{},
+		ClientDistDir:       "/nonexistent-client-dist",
+	}
+	for _, fn := range overrides {
+		fn(&cfg)
+	}
+	return cfg
+}
+
+func TestParseAliases(t *testing.T) {
+	defaults := ParseAliases("", "user@example.internal", "example.internal")
+	if len(defaults) != 2 || defaults[0].Shorthand != "quartz" || defaults[1].Shorthand != "me" {
+		t.Fatalf("unexpected default aliases: %+v", defaults)
+	}
+	if defaults[0].Email != "quartz@example.internal" || defaults[1].Email != "user@example.internal" {
+		t.Fatalf("unexpected default emails: %+v", defaults)
+	}
+
+	csv := ParseAliases("quartz:quartz@example.internal,agy:agy@example.internal,macmini:mm@example.internal,me:user@example.internal", "user@example.internal", "example.internal")
+	if len(csv) != 4 {
+		t.Fatalf("expected 4 aliases, got %d", len(csv))
+	}
+	if csv[0].Label != "Quartz" || csv[0].Color != "#6366f1" {
+		t.Fatalf("unexpected quartz style: %+v", csv[0])
+	}
+	if csv[1].Label != "Agy" || csv[1].Color != "#f59e0b" {
+		t.Fatalf("unexpected agy style: %+v", csv[1])
+	}
+	if csv[2].Label != "Mac Mini" || csv[2].Color != "#0ea5e9" {
+		t.Fatalf("unexpected macmini style: %+v", csv[2])
+	}
+	if csv[3].Label != "me" || csv[3].Color != "#10b981" {
+		t.Fatalf("unexpected me style: %+v", csv[3])
+	}
+
+	jsonAliases := ParseAliases(`[{"shorthand":"Ops","email":"OPS@EXAMPLE.COM","label":"Operations","color":"#ff0000"}]`, "user@example.com", "example.com")
+	if len(jsonAliases) != 1 || jsonAliases[0].Shorthand != "ops" || jsonAliases[0].Email != "ops@example.com" || jsonAliases[0].Label != "Operations" {
+		t.Fatalf("unexpected JSON aliases: %+v", jsonAliases)
+	}
+}
+
+func TestNormalizeBasePath(t *testing.T) {
+	cases := map[string]string{
+		"":         "",
+		"/":        "",
+		"  /  ":    "",
+		"mail":     "/mail",
+		"/mail/":   "/mail",
+		"//a/b///": "/a/b",
+	}
+	for in, want := range cases {
+		if got := NormalizeBasePath(in); got != want {
+			t.Errorf("NormalizeBasePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseAllowedTailnetUsers(t *testing.T) {
+	if got := ParseAllowedTailnetUsers(""); len(got) != 0 {
+		t.Fatalf("expected empty, got %v", got)
+	}
+	if got := ParseAllowedTailnetUsers("   "); len(got) != 0 {
+		t.Fatalf("expected empty, got %v", got)
+	}
+	got := ParseAllowedTailnetUsers("Owner@Example.COM, other@example.com,,owner@example.com")
+	if len(got) != 2 || got[0] != "owner@example.com" || got[1] != "other@example.com" {
+		t.Fatalf("unexpected allowed users: %v", got)
+	}
+}
+
+func TestLoadConfigPasswordFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "jmap.password")
+	if err := os.WriteFile(pwFile, []byte("test-password\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTZ_MAIL_PASSWORD", "")
+	t.Setenv("QUARTZ_MAIL_PASSWORD_FILE", pwFile)
+	t.Setenv("QUARTZ_MAIL_USERNAME", "user@example.com")
+	t.Setenv("QUARTZ_MAIL_ALLOWED_TAILNET_USERS", "")
+
+	_, _, err := LoadConfig(nil)
+	if err == nil || !strings.Contains(err.Error(), "loose permissions") {
+		t.Fatalf("expected loose permissions error, got %v", err)
+	}
+
+	if err := os.Chmod(pwFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, exitOK, err := LoadConfig([]string{"--base-path=/", "--jmap-url=http://127.0.0.1:9090"})
+	if err != nil || exitOK {
+		t.Fatalf("unexpected error=%v exitOK=%v", err, exitOK)
+	}
+	if cfg.JmapPassword != "test-password" || cfg.BasePath != "" || cfg.StalwartInternalURL != "http://127.0.0.1:9090" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+
+	_, exitOK, err = LoadConfig([]string{"--version"})
+	if err != nil || !exitOK {
+		t.Fatalf("expected --version exitOK=true, got err=%v exitOK=%v", err, exitOK)
+	}
+	_, exitOK, err = LoadConfig([]string{"--help"})
+	if err != nil || !exitOK {
+		t.Fatalf("expected --help exitOK=true, got err=%v exitOK=%v", err, exitOK)
+	}
+}
+
+func TestTailnetIdentityAndSecurityHeaders(t *testing.T) {
+	srv := New(testConfig())
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8505/mail/api/bootstrap", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without Tailscale header, got %d", rec.Code)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8505/mail/api/bootstrap", nil)
+	req2.Header.Set("Tailscale-User-Login", "intruder@example.com")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong user, got %d", rec2.Code)
+	}
+
+	healthReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8505/mail/healthz", nil)
+	healthRec := httptest.NewRecorder()
+	srv.ServeHTTP(healthRec, healthReq)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for healthz, got %d", healthRec.Code)
+	}
+	if !strings.Contains(healthRec.Body.String(), `"ok":true`) {
+		t.Fatalf("unexpected healthz body: %s", healthRec.Body.String())
+	}
+	if healthRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("missing nosniff header")
+	}
+	if healthRec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatal("missing X-Frame-Options header")
+	}
+	if !strings.Contains(healthRec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatal("missing CSP frame-ancestors 'none'")
+	}
+
+	redirReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8505/mail", nil)
+	redirRec := httptest.NewRecorder()
+	srv.ServeHTTP(redirRec, redirReq)
+	if redirRec.Code != http.StatusMovedPermanently || redirRec.Header().Get("Location") != "/mail/" {
+		t.Fatalf("expected 301 -> /mail/, got %d loc=%q", redirRec.Code, redirRec.Header().Get("Location"))
+	}
+}
+
+func TestCSRFMiddleware(t *testing.T) {
+	srv := New(testConfig(func(c *ServerConfig) { c.AllowedTailnetUsers = nil }))
+
+	evil := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", strings.NewReader("{}"))
+	evil.Host = "laptop.tail999.ts.net"
+	evil.Header.Set("Origin", "https://evil.example")
+	evil.Header.Set("Sec-Fetch-Site", "cross-site")
+	evil.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, evil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", rec.Code)
+	}
+
+	badCT := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", strings.NewReader("plain"))
+	badCT.Host = "laptop.tail999.ts.net"
+	badCT.Header.Set("Origin", "https://laptop.tail999.ts.net")
+	badCT.Header.Set("Sec-Fetch-Site", "same-origin")
+	badCT.Header.Set("Content-Type", "text/plain")
+	recCT := httptest.NewRecorder()
+	srv.ServeHTTP(recCT, badCT)
+	if recCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for non-JSON Content-Type, got %d", recCT.Code)
+	}
+}
+
+func TestPathTokensAndURLHelpers(t *testing.T) {
+	if !IsValidPathToken("u1234-abc_99") || !IsValidPathToken("G1a2b3c4d5:0") {
+		t.Fatal("expected valid tokens to pass")
+	}
+	for _, bad := range []string{"..", "a/../b", "abc/def", "abc?foo=1", "", strings.Repeat("a", 257)} {
+		if IsValidPathToken(bad) {
+			t.Fatalf("expected invalid token %q to fail", bad)
+		}
+	}
+
+	base := "http://127.0.0.1:8080"
+	if got := RewriteUpstreamToInternal("https://laptop.tail999.ts.net/jmap/api", base); got != base+"/jmap/api" {
+		t.Fatalf("got %q", got)
+	}
+	if got := RewriteUpstreamToInternal("/jmap/../session", base); got != base+"/session" {
+		t.Fatalf("got %q", got)
+	}
+	if got := RewriteUpstreamToInternal("//evil.example/jmap/api", base); got != base+"/jmap/api" {
+		t.Fatalf("got %q", got)
+	}
+	if got := RewriteUpstreamToInternal("/jmap/my file", base); got != base+"/jmap/my%20file" {
+		t.Fatalf("got %q", got)
+	}
+	if got := RewriteUpstreamToInternal("/jmap/session", "http://127.0.0.1:8080/prefix"); got != base+"/jmap/session" {
+		t.Fatalf("got %q", got)
+	}
+
+	gotEvents := ExpandURLTemplate("http://127.0.0.1:8080/jmap/events{?types,closeafter,ping}", map[string]string{
+		"types":      "Email,Mailbox",
+		"closeafter": "no",
+		"ping":       "30",
+	})
+	if gotEvents != "http://127.0.0.1:8080/jmap/events?types=Email%2CMailbox&closeafter=no&ping=30" {
+		t.Fatalf("unexpected expanded events URL: %q", gotEvents)
+	}
+
+	gotDL := ExpandURLTemplate("http://127.0.0.1:8080/jmap/download/{accountId}/{blobId}/{name}?type={type}", map[string]string{
+		"accountId": "acc1",
+		"blobId":    "b123",
+		"name":      "report 1.pdf",
+		"type":      "application/pdf",
+	})
+	if gotDL != "http://127.0.0.1:8080/jmap/download/acc1/b123/report%201.pdf?type=application%2Fpdf" {
+		t.Fatalf("unexpected expanded download URL: %q", gotDL)
+	}
+}
+
+func TestContentDisposition(t *testing.T) {
+	if !strings.HasPrefix(GetSafeContentDisposition("image/png", "pic.png", false), "inline;") {
+		t.Fatal("expected image/png inline")
+	}
+	if !strings.HasPrefix(GetSafeContentDisposition("application/pdf", "doc.pdf", false), "inline;") {
+		t.Fatal("expected application/pdf inline")
+	}
+	if !strings.HasPrefix(GetSafeContentDisposition("text/html", "evil.html", false), "attachment;") {
+		t.Fatal("expected text/html attachment")
+	}
+	if !strings.HasPrefix(GetSafeContentDisposition("image/svg+xml", "evil.svg", false), "attachment;") {
+		t.Fatal("expected image/svg+xml attachment")
+	}
+	if !strings.HasPrefix(GetSafeContentDisposition("image/png", "pic.png", true), "attachment;") {
+		t.Fatal("expected forceDownload=true attachment")
+	}
+	sanitized := GetSafeContentDisposition("text/plain", "a\"b\r\nc\\d.txt", false)
+	if strings.ContainsAny(sanitized, "\r\n") {
+		t.Fatalf("CRLF leaked in Content-Disposition: %q", sanitized)
+	}
+}
+
+func TestStaticServingEmbeddedAndDisk(t *testing.T) {
+	memFS := fstest.MapFS{
+		"index.html":        {Data: []byte("<html>embedded</html>")},
+		"assets/app-123.js": {Data: []byte("console.log('ok')")},
+	}
+	srv := NewWithAssets(testConfig(), memFS)
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/assets/app-123.js", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("unexpected asset response: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+
+	spaReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/inbox/123", nil)
+	spaRec := httptest.NewRecorder()
+	srv.ServeHTTP(spaRec, spaReq)
+	if spaRec.Code != 200 || spaRec.Header().Get("Cache-Control") != "no-cache" || !strings.Contains(spaRec.Body.String(), "embedded") {
+		t.Fatalf("unexpected SPA fallback: code=%d cc=%q body=%q", spaRec.Code, spaRec.Header().Get("Cache-Control"), spaRec.Body.String())
+	}
+}
+
+func TestProxyBootstrapCachingUploadDownloadSSE(t *testing.T) {
+	var discoveryCount atomic.Int32
+	var forceAPIStatus atomic.Int32
+	forceAPIStatus.Store(200)
+	sseCanceled := make(chan struct{}, 1)
+
+	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user@example.com:test-password"))
+
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != expectedAuth {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/.well-known/jmap":
+			discoveryCount.Add(1)
+			http.Redirect(w, r, "https://public.example/jmap/session", http.StatusFound)
+		case "/jmap/session":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"capabilities": map[string]any{
+					"urn:ietf:params:jmap:core": map[string]any{
+						"maxSizeUpload": float64(16),
+					},
+				},
+				"accounts":        map[string]any{},
+				"primaryAccounts": map[string]string{},
+				"username":        "user@example.com",
+				"apiUrl":          "https://public.example/jmap/api",
+				"downloadUrl":     "https://public.example/jmap/download/{accountId}/{blobId}/{name}?type={type}",
+				"uploadUrl":       "https://public.example/jmap/upload/{accountId}",
+				"eventSourceUrl":  "https://public.example/jmap/events{?types,closeafter,ping}",
+				"state":           "s1",
+			})
+		case "/jmap/api":
+			st := int(forceAPIStatus.Load())
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(st)
+			_, _ = io.WriteString(w, `{"methodResponses":[]}`)
+		case "/jmap/upload/acc1":
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"size": len(data)})
+		case "/jmap/download/acc1/b1/evil.html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, "<script>alert(1)</script>")
+		case "/jmap/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			_, _ = io.WriteString(w, "event: state\ndata: {\"changed\":true}\n\n")
+			flusher.Flush()
+			<-r.Context().Done()
+			select {
+			case sseCanceled <- struct{}{}:
+			default:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	upstreamURL = upstream.URL
+
+	srv := New(testConfig(func(c *ServerConfig) {
+		c.StalwartInternalURL = upstreamURL
+	}))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. Bootstrap & session rewrite + redirect following
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/mail/api/bootstrap", nil)
+	req.Header.Set("Tailscale-User-Login", "OWNER@EXAMPLE.COM")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot BootstrapResponse
+	if err := json.NewDecoder(res.Body).Decode(&boot); err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != 200 || boot.Session.APIURL != "/mail/api/jmap/api" {
+		t.Fatalf("unexpected bootstrap response: code=%d apiUrl=%q", res.StatusCode, boot.Session.APIURL)
+	}
+
+	// Second bootstrap should hit session cache
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/mail/api/bootstrap", nil)
+	req2.Header.Set("Tailscale-User-Login", "owner@example.com")
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res2.Body.Close()
+	if discoveryCount.Load() != 1 {
+		t.Fatalf("expected cached session (1 discovery), got %d", discoveryCount.Load())
+	}
+
+	// 2. JMAP API proxy + cache invalidation on 500
+	apiReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mail/api/jmap/api", strings.NewReader(`{"using":[],"methodCalls":[]}`))
+	apiReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	apiReq.Header.Set("Content-Type", "application/json")
+	apiRes, err := http.DefaultClient.Do(apiReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = apiRes.Body.Close()
+	if apiRes.StatusCode != 200 || apiRes.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected API response: code=%d cc=%q", apiRes.StatusCode, apiRes.Header.Get("Cache-Control"))
+	}
+
+	forceAPIStatus.Store(500)
+	apiReq500, _ := http.NewRequest(http.MethodPost, ts.URL+"/mail/api/jmap/api", strings.NewReader(`{}`))
+	apiReq500.Header.Set("Tailscale-User-Login", "owner@example.com")
+	apiReq500.Header.Set("Content-Type", "application/json")
+	apiRes500, _ := http.DefaultClient.Do(apiReq500)
+	_ = apiRes500.Body.Close()
+	forceAPIStatus.Store(200)
+
+	req3, _ := http.NewRequest(http.MethodGet, ts.URL+"/mail/api/bootstrap", nil)
+	req3.Header.Set("Tailscale-User-Login", "owner@example.com")
+	res3, _ := http.DefaultClient.Do(req3)
+	_ = res3.Body.Close()
+	if discoveryCount.Load() != 2 {
+		t.Fatalf("expected cache invalidation after 500 (2 discoveries), got %d", discoveryCount.Load())
+	}
+
+	// 3. Upload cap (Content-Length and chunked)
+	okUp, _ := http.NewRequest(http.MethodPost, ts.URL+"/mail/api/jmap/upload/acc1", bytes.NewReader([]byte("hello")))
+	okUp.Header.Set("Tailscale-User-Login", "owner@example.com")
+	okUpRes, err := http.DefaultClient.Do(okUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okUpRes.Body.Close()
+	if okUpRes.StatusCode != 200 {
+		t.Fatalf("expected 200 upload, got %d", okUpRes.StatusCode)
+	}
+
+	bigUp, _ := http.NewRequest(http.MethodPost, ts.URL+"/mail/api/jmap/upload/acc1", bytes.NewReader(bytes.Repeat([]byte("x"), 32)))
+	bigUp.Header.Set("Tailscale-User-Login", "owner@example.com")
+	bigUpRes, err := http.DefaultClient.Do(bigUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bigUpRes.Body.Close()
+	if bigUpRes.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized upload, got %d", bigUpRes.StatusCode)
+	}
+
+	// Chunked upload (ContentLength == -1)
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(bytes.Repeat([]byte("z"), 32))
+		_ = pw.Close()
+	}()
+	chunkUp, _ := http.NewRequest(http.MethodPost, ts.URL+"/mail/api/jmap/upload/acc1", pr)
+	chunkUp.ContentLength = -1
+	chunkUp.Header.Set("Tailscale-User-Login", "owner@example.com")
+	chunkUpRes, err := http.DefaultClient.Do(chunkUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = chunkUpRes.Body.Close()
+	if chunkUpRes.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized chunked upload, got %d", chunkUpRes.StatusCode)
+	}
+
+	// 4. Download security headers (sandbox CSP, nosniff, attachment)
+	dlReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/mail/api/jmap/download/acc1/b1/evil.html?type=text/html", nil)
+	dlReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	dlRes, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dlRes.Body.Close()
+	if dlRes.StatusCode != 200 {
+		t.Fatalf("expected 200 download, got %d", dlRes.StatusCode)
+	}
+	if dlRes.Header.Get("Content-Security-Policy") != "sandbox; default-src 'none'" {
+		t.Fatalf("unexpected download CSP: %q", dlRes.Header.Get("Content-Security-Policy"))
+	}
+	if dlRes.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff on download")
+	}
+	if !strings.HasPrefix(dlRes.Header.Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("expected attachment disposition, got %q", dlRes.Header.Get("Content-Disposition"))
+	}
+
+	// 5. SSE streaming & immediate ': connected' flush + clean cancel
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mail/api/jmap/events", nil)
+	sseReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	sseRes, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseRes.Body.Close()
+	if sseRes.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("missing X-Accel-Buffering: no")
+	}
+	reader := bufio.NewReader(sseRes.Body)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil || firstLine != ": connected\n" {
+		t.Fatalf("expected ': connected\\n', got %q err=%v", firstLine, err)
+	}
+	sseCancel()
+	select {
+	case <-sseCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected upstream SSE request to be canceled when client disconnected")
+	}
+}
