@@ -1,24 +1,25 @@
-# Example systemd user unit for quartz-mail.
+# Example systemd user unit for quartz-mail (~/.config/systemd/user/quartz-mail.service).
 # Replace every <placeholder> before installing; do not commit your real
 # username, home path, or password-file location back to the repository.
-# Prefer the standalone binary (ExecStart below) over a node/dist install.
+# To keep the user service running after logout / across reboots, run:
+#   loginctl enable-linger "$USER"
+# Optional overrides can also be placed in ~/.config/quartz-mail/env.
 
 [Unit]
 Description=Quartz Mail — Modern JMAP Webmail
-After=network-online.target stalwart.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/quartz-mail
-Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
 Environment=PORT=8505
 Environment=BASE_PATH=/mail
 Environment=STALWART_INTERNAL_URL=http://127.0.0.1:8080
 Environment=QUARTZ_MAIL_USERNAME=<you@your-mail-domain>
-Environment=QUARTZ_MAIL_PASSWORD_FILE=/home/<user>/.quartz/channels/jmap.password
+Environment=QUARTZ_MAIL_PASSWORD_FILE=%h/.quartz/channels/jmap.password
 Environment=QUARTZ_MAIL_ALLOWED_TAILNET_USERS=<your-tailnet-login@example.com>
+EnvironmentFile=-%h/.config/quartz-mail/env
 ExecStart=/usr/local/bin/quartz-mail
 Restart=always
 RestartSec=3
