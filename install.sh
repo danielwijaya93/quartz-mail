@@ -7,7 +7,7 @@
 #   # Or install to ~/.local/bin without sudo:
 #   curl -fsSL https://raw.githubusercontent.com/danielwijaya93/quartz-mail/main/install.sh | sh
 #   # Pin a specific release tag:
-#   curl -fsSL https://raw.githubusercontent.com/danielwijaya93/quartz-mail/main/install.sh | VERSION=v0.3.3 sudo -E sh
+#   curl -fsSL https://raw.githubusercontent.com/danielwijaya93/quartz-mail/main/install.sh | VERSION=v1.0.0 sudo -E sh
 set -eu
 
 REPO="danielwijaya93/quartz-mail"
@@ -71,10 +71,15 @@ echo "==> Installed $("${INSTALL_DIR}/quartz-mail" --version 2>/dev/null || echo
 
 # Restart systemd service if already active (system service when root, user service otherwise)
 if command -v systemctl >/dev/null 2>&1; then
-  if [ "$(id -u)" -eq 0 ] && systemctl is-active --quiet quartz-mail.service 2>/dev/null; then
-    systemctl restart quartz-mail.service
-    echo "==> Restarted system quartz-mail.service"
-  elif [ "$(id -u)" -ne 0 ] && systemctl --user is-active --quiet quartz-mail.service 2>/dev/null; then
+  if [ "$(id -u)" -eq 0 ]; then
+    if systemctl is-active --quiet quartz-mail.service 2>/dev/null; then
+      systemctl restart quartz-mail.service
+      echo "==> Restarted system quartz-mail.service"
+    else
+      echo "==> Note: if you run quartz-mail as a systemd user unit, restart it as your user:"
+      echo "    systemctl --user restart quartz-mail.service"
+    fi
+  elif systemctl --user is-active --quiet quartz-mail.service 2>/dev/null; then
     systemctl --user restart quartz-mail.service
     echo "==> Restarted user quartz-mail.service"
   fi

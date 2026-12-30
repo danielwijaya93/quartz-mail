@@ -43,9 +43,14 @@ jobs:
 
       - name: Cross-compile standalone Go binaries
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/quartz-mail-linux-x64 ./cmd/quartz-mail
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/quartz-mail-linux-arm64 ./cmd/quartz-mail
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/quartz-mail-darwin-arm64 ./cmd/quartz-mail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          LDFLAGS="-s -w -X github.com/danielwijaya93/quartz-mail/internal/server.AppVersion=${VERSION}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/quartz-mail-linux-x64 ./cmd/quartz-mail
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/quartz-mail-linux-arm64 ./cmd/quartz-mail
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/quartz-mail-darwin-arm64 ./cmd/quartz-mail
           ./dist/quartz-mail-linux-x64 --version
           (cd dist && sha256sum quartz-mail-* > SHA256SUMS.txt)
 

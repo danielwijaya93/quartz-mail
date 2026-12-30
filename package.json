@@ -1,6 +1,6 @@
 {
   "name": "quartz-mail",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
