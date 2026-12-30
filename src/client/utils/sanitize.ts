@@ -112,11 +112,6 @@ export function prepareEmailIframeDoc(
     processed = processed.replace(CSS_REMOTE_URL_RE, 'none');
   }
 
-  // Wrap top-level tables in horizontal-scroll wrappers so wide tables never clip
-  processed = processed.replace(/<table\b[\s\S]*?<\/table>/gi, (tableHtml) => {
-    return `<div class="__qm_table_wrap">${tableHtml}</div>`;
-  });
-
   // Ensure links open in a new tab safely
   processed = processed.replace(/<a\b([^>]*)>/gi, (_full, attrs: string) => {
     const cleaned = attrs
@@ -196,7 +191,8 @@ export function prepareEmailIframeDoc(
     display: flow-root;
     padding-bottom: 6px;
   }
-  .__qm_table_wrap {
+  #__qm_root > table {
+    display: block;
     overflow-x: auto;
     max-width: 100%;
     margin: 0.5em 0;

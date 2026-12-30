@@ -121,7 +121,7 @@ make build-go
 
 `make build-go` builds the Vite client (`dist/client`), copies it into `internal/server/clientdist/` for `//go:embed`, and compiles a static `CGO_ENABLED=0` binary to `dist/quartz-mail`.
 
-**Live dev with HMR (Vite `:5173` + dev BFF):**
+**Live dev with HMR (Go BFF + Vite `:5173`):**
 ```bash
 QUARTZ_MAIL_USERNAME=you@your-mail-domain \
 QUARTZ_MAIL_PASSWORD_FILE=~/.quartz/channels/jmap.password \

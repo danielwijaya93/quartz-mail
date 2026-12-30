@@ -1,13 +1,18 @@
 package server
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const defaultCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
@@ -77,7 +82,9 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		if r.Method != http.MethodHead {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		}
 	})
 
 	rootMux.Handle(basePath+"/api/", apiChain)
@@ -100,6 +107,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
+// injectBasePath injects a <base href="..."> tag and window.__QM_BASE_PATH__
+// into index.html so prebuilt binaries work under any runtime --base-path.
+func injectBasePath(rawHTML []byte, basePath string) []byte {
+	baseHref := basePath + "/"
+	encodedBase, _ := json.Marshal(basePath)
+	snippet := fmt.Sprintf(`<base href="%s" /><script>window.__QM_BASE_PATH__=%s;</script>`, html.EscapeString(baseHref), string(encodedBase))
+
+	s := string(rawHTML)
+	if idx := strings.Index(strings.ToLower(s), "<head>"); idx >= 0 {
+		insertAt := idx + len("<head>")
+		return []byte(s[:insertAt] + snippet + s[insertAt:])
+	}
+	return []byte(snippet + s)
+}
+
+func serveStaticBytes(w http.ResponseWriter, r *http.Request, name string, modTime time.Time, data []byte, cacheCtrl string) {
+	ext := strings.ToLower(filepath.Ext(name))
+	ct := MIMEByExt[ext]
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	sum := sha256.Sum256(data)
+	etag := fmt.Sprintf(`"%x"`, sum[:8])
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", cacheCtrl)
+	w.Header().Set("ETag", etag)
+	http.ServeContent(w, r, name, modTime, bytes.NewReader(data))
+}
+
 func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handler {
 	cleanRoot := filepath.Clean(clientDistDir)
 	indexPath := filepath.Join(cleanRoot, "index.html")
@@ -118,11 +155,11 @@ func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handl
 
 		if embedded != nil {
 			if cleanRel != "" && !strings.Contains(cleanRel, "..") {
-				if serveEmbeddedFile(w, embedded, cleanRel) {
+				if serveEmbeddedFile(w, r, embedded, cleanRel, basePath) {
 					return
 				}
 			}
-			if serveEmbeddedFile(w, embedded, "index.html") {
+			if serveEmbeddedFile(w, r, embedded, "index.html", basePath) {
 				return
 			}
 		}
@@ -134,40 +171,36 @@ func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handl
 				if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 					data, readErr := os.ReadFile(candidate)
 					if readErr == nil {
-						ext := strings.ToLower(filepath.Ext(candidate))
-						ct := MIMEByExt[ext]
-						if ct == "" {
-							ct = "application/octet-stream"
-						}
 						cacheCtrl := "no-cache"
 						if strings.HasPrefix(cleanRel, "assets/") {
 							cacheCtrl = "public, max-age=31536000, immutable"
 						}
-						w.Header().Set("Content-Type", ct)
-						w.Header().Set("Cache-Control", cacheCtrl)
-						w.WriteHeader(http.StatusOK)
-						_, _ = w.Write(data)
+						if cleanRel == "index.html" {
+							data = injectBasePath(data, basePath)
+						}
+						serveStaticBytes(w, r, cleanRel, info.ModTime(), data, cacheCtrl)
 						return
 					}
 				}
 			}
 		}
 
-		if html, err := os.ReadFile(indexPath); err == nil {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(html)
-			return
+		if info, statErr := os.Stat(indexPath); statErr == nil && info.Mode().IsRegular() {
+			if rawHTML, err := os.ReadFile(indexPath); err == nil {
+				serveStaticBytes(w, r, "index.html", info.ModTime(), injectBasePath(rawHTML, basePath), "no-cache")
+				return
+			}
 		}
 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, "Quartz Mail frontend not built yet. Run `npm run build` or `npm run dev`.")
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, "Quartz Mail frontend not built yet. Run `npm run build` or `npm run dev`.")
+		}
 	})
 }
 
-func serveEmbeddedFile(w http.ResponseWriter, fsys fs.FS, name string) bool {
+func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, basePath string) bool {
 	f, err := fsys.Open(name)
 	if err != nil {
 		return false
@@ -183,18 +216,13 @@ func serveEmbeddedFile(w http.ResponseWriter, fsys fs.FS, name string) bool {
 		return false
 	}
 
-	ext := strings.ToLower(filepath.Ext(name))
-	ct := MIMEByExt[ext]
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
 	cacheCtrl := "no-cache"
 	if strings.HasPrefix(name, "assets/") {
 		cacheCtrl = "public, max-age=31536000, immutable"
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", cacheCtrl)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if name == "index.html" {
+		data = injectBasePath(data, basePath)
+	}
+	serveStaticBytes(w, r, name, info.ModTime(), data, cacheCtrl)
 	return true
 }

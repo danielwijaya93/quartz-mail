@@ -63,6 +63,12 @@ func IsSameOriginRequest(r *http.Request) bool {
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		host := r.Header.Get("X-Forwarded-Host")
+		if host != "" {
+			if idx := strings.IndexByte(host, ','); idx >= 0 {
+				host = host[:idx]
+			}
+			host = strings.TrimSpace(host)
+		}
 		if host == "" {
 			host = r.Host
 		}

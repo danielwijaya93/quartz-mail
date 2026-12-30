@@ -162,7 +162,7 @@ func ParseAliases(raw, accountEmail, defaultDomain string) []ContactAlias {
 		} else if !hasColon {
 			email = strings.ToLower(shorthand + "@" + defaultDomain)
 		} else {
-			email = ""
+			continue
 		}
 		style, ok := knownAliasStyles[shorthand]
 		label := shorthand
@@ -181,7 +181,7 @@ func ParseAliases(raw, accountEmail, defaultDomain string) []ContactAlias {
 	return out
 }
 
-func ParseCLIArgs(args []string) CLIFlags {
+func ParseCLIArgs(args []string) (CLIFlags, error) {
 	var flags CLIFlags
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -194,13 +194,19 @@ func ParseCLIArgs(args []string) CLIFlags {
 			continue
 		}
 		if !strings.HasPrefix(arg, "--") {
-			continue
+			return CLIFlags{}, fmt.Errorf("unknown argument: %s", arg)
 		}
 		body := arg[2:]
 		key, val, hasEq := strings.Cut(body, "=")
+		switch key {
+		case "host", "port", "base-path", "stalwart-url", "jmap-url",
+			"username", "password-file", "default-domain", "aliases", "allowed-tailnet-users":
+		default:
+			return CLIFlags{}, fmt.Errorf("unknown flag: --%s", key)
+		}
 		if !hasEq {
 			if i+1 >= len(args) {
-				continue
+				return CLIFlags{}, fmt.Errorf("missing value for flag: --%s", key)
 			}
 			i++
 			val = args[i]
@@ -228,7 +234,7 @@ func ParseCLIArgs(args []string) CLIFlags {
 			flags.hasAllowedTailnetUsers = true
 		}
 	}
-	return flags
+	return flags, nil
 }
 
 func FormatHelpText() string {
@@ -264,7 +270,10 @@ func firstNonEmpty(vals ...string) string {
 // LoadConfig parses CLI args and environment variables into a ServerConfig.
 // If exitOK is true, --version or --help was requested and handled.
 func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
-	cli := ParseCLIArgs(args)
+	cli, parseFlagsErr := ParseCLIArgs(args)
+	if parseFlagsErr != nil {
+		return ServerConfig{}, false, parseFlagsErr
+	}
 	if cli.Version {
 		fmt.Println(AppVersion)
 		return ServerConfig{}, true, nil
@@ -276,8 +285,8 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 
 	portStr := firstNonEmpty(cli.Port, os.Getenv("PORT"), "8505")
 	port, parseErr := strconv.Atoi(portStr)
-	if parseErr != nil || port == 0 {
-		port = 8505
+	if parseErr != nil || port < 1 || port > 65535 {
+		return ServerConfig{}, false, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portStr)
 	}
 
 	host := firstNonEmpty(cli.Host, os.Getenv("HOST"), "127.0.0.1")
@@ -295,8 +304,13 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 		"/",
 	)
 	jmapUsername := strings.TrimSpace(
-		firstNonEmpty(cli.Username, os.Getenv("QUARTZ_MAIL_USERNAME"), "user@example.com"),
+		firstNonEmpty(cli.Username, os.Getenv("QUARTZ_MAIL_USERNAME")),
 	)
+	if jmapUsername == "" {
+		return ServerConfig{}, false, fmt.Errorf(
+			"Missing JMAP username: pass --username <email> or set QUARTZ_MAIL_USERNAME.",
+		)
+	}
 
 	inferredDomain := "example.com"
 	if _, dom, ok := strings.Cut(jmapUsername, "@"); ok && dom != "" {

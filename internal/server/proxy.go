@@ -76,16 +76,21 @@ func newJmapProxy(cfg ServerConfig) *jmapProxy {
 	noRedirect := func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	apiTransport := http.DefaultTransport.(*http.Transport).Clone()
+	apiTransport.ResponseHeaderTimeout = 30 * time.Second
+
+	sseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	sseTransport.ResponseHeaderTimeout = 0
+
 	return &jmapProxy{
 		cfg:        cfg,
 		authHeader: buildBasicAuthHeader(cfg.JmapUsername, cfg.JmapPassword),
 		client: &http.Client{
-			Transport:     transport,
+			Transport:     apiTransport,
 			CheckRedirect: noRedirect,
 		},
 		sseClient: &http.Client{
-			Transport:     transport,
+			Transport:     sseTransport,
 			Timeout:       0,
 			CheckRedirect: noRedirect,
 		},
@@ -322,43 +327,53 @@ func (p *jmapProxy) getUpstreamSession(ctx context.Context, forceRefresh bool) (
 	p.inFlight = call
 	p.mu.Unlock()
 
-	headers := http.Header{
-		"Authorization": {p.authHeader},
-		"Accept":        {"application/json"},
-	}
-	res, err := p.fetchWithManualRedirects(ctx, p.client, http.MethodGet, p.cfg.StalwartInternalURL+"/.well-known/jmap", headers)
-	if err == nil {
-		defer res.Body.Close()
-		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			p.invalidateSessionOnError(res.StatusCode)
-			snippet, _ := io.ReadAll(io.LimitReader(res.Body, 200))
-			err = fmt.Errorf("JMAP session discovery failed (%d): %s", res.StatusCode, string(snippet))
-		} else {
-			var session JmapSession
-			if decErr := json.NewDecoder(res.Body).Decode(&session); decErr != nil {
-				err = fmt.Errorf("invalid JMAP session JSON: %w", decErr)
+	go func() {
+		discCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		headers := http.Header{
+			"Authorization": {p.authHeader},
+			"Accept":        {"application/json"},
+		}
+		res, err := p.fetchWithManualRedirects(discCtx, p.client, http.MethodGet, p.cfg.StalwartInternalURL+"/.well-known/jmap", headers)
+		if err == nil {
+			defer res.Body.Close()
+			if res.StatusCode < 200 || res.StatusCode >= 300 {
+				p.invalidateSessionOnError(res.StatusCode)
+				snippet, _ := io.ReadAll(io.LimitReader(res.Body, 200))
+				err = fmt.Errorf("JMAP session discovery failed (%d): %s", res.StatusCode, string(snippet))
 			} else {
-				call.session = &upstreamSessionCache{
-					raw:            session,
-					fetchedAt:      time.Now(),
-					apiURLInternal: RewriteUpstreamToInternal(session.APIURL, p.cfg.StalwartInternalURL),
+				var session JmapSession
+				if decErr := json.NewDecoder(res.Body).Decode(&session); decErr != nil {
+					err = fmt.Errorf("invalid JMAP session JSON: %w", decErr)
+				} else {
+					call.session = &upstreamSessionCache{
+						raw:            session,
+						fetchedAt:      time.Now(),
+						apiURLInternal: RewriteUpstreamToInternal(session.APIURL, p.cfg.StalwartInternalURL),
+					}
 				}
 			}
 		}
-	}
-	call.err = err
+		call.err = err
 
-	p.mu.Lock()
-	if err == nil && call.session != nil {
-		p.cache = call.session
-	}
-	if p.inFlight == call {
-		p.inFlight = nil
-	}
-	close(call.done)
-	p.mu.Unlock()
+		p.mu.Lock()
+		if err == nil && call.session != nil {
+			p.cache = call.session
+		}
+		if p.inFlight == call {
+			p.inFlight = nil
+		}
+		close(call.done)
+		p.mu.Unlock()
+	}()
 
-	return call.session, call.err
+	select {
+	case <-call.done:
+		return call.session, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func maxSizeUploadFromSession(session JmapSession) int64 {
@@ -641,7 +656,7 @@ func (p *jmapProxy) handleJmapEvents(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
 
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 4*1024)
 	for {
 		n, readErr := res.Body.Read(buf)
 		if n > 0 {

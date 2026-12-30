@@ -126,13 +126,6 @@ export function useMailApp() {
     setToast(null);
   }, []);
 
-  // Update browser tab title with Inbox unread count
-  useEffect(() => {
-    const inbox = mailboxes.find((m) => m.role === 'inbox');
-    const unread = inbox ? inbox.unreadThreads || inbox.unreadEmails : 0;
-    document.title = unread > 0 ? `(${unread}) Quartz Mail` : 'Quartz Mail';
-  }, [mailboxes]);
-
   // Derive per-contact unread counts from loaded Inbox threads (preserved across nav switches)
   const unreadCountByContact = useMemo<Record<string, number>>(() => {
     const counts: Record<string, number> = {};
@@ -450,7 +443,9 @@ export function useMailApp() {
     let cancelled = false;
     (async () => {
       try {
-        const basePath = import.meta.env.BASE_URL.replace(/\/+$/, '');
+        const injectedBase = (window as unknown as { __QM_BASE_PATH__?: unknown }).__QM_BASE_PATH__;
+        const rawBase = typeof injectedBase === 'string' ? injectedBase : import.meta.env.BASE_URL;
+        const basePath = rawBase === './' ? '' : rawBase.replace(/\/+$/, '');
         const boot = await fetchBootstrap(basePath);
         if (cancelled) return;
         const jmapClient = new JmapClient(boot.session);
@@ -1032,11 +1027,13 @@ export function useMailApp() {
       if (activeThreadId && threadIds.includes(activeThreadId)) setActiveThreadId(null);
 
       try {
-        const patch: Record<string, Record<string, unknown>> = {};
-        for (const eid of allEmailIds) {
-          patch[eid] = { mailboxIds: { [trashMb.id]: true } };
+        if (allEmailIds.length > 0) {
+          const patch: Record<string, Record<string, unknown>> = {};
+          for (const eid of allEmailIds) {
+            patch[eid] = { mailboxIds: { [trashMb.id]: true } };
+          }
+          await client.updateEmails(patch);
         }
-        await client.updateEmails(patch);
         showToast(
           threadIds.length === 1 ? 'Moved to Trash' : `${threadIds.length} moved to Trash`,
           Object.keys(undoSnapshot).length > 0

@@ -3,9 +3,8 @@
 ## Identity
 - **Repo**: `danielwijaya93/quartz-mail` (standalone Gmail-style JMAP webmail for Stalwart & Quartz)
 - **Stack**:
-  - **Production server**: zero-dependency stdlib Go BFF (`cmd/quartz-mail/`, `internal/server/`, Go 1.24) embedding `dist/client` via `//go:embed` into a single static binary (`make build-go` → `dist/quartz-mail`).
+  - **Production & dev server**: zero-dependency stdlib Go BFF (`cmd/quartz-mail/`, `internal/server/`, Go 1.24) embedding `dist/client` via `//go:embed` into a single static binary (`make build-go` → `dist/quartz-mail`).
   - **Frontend**: TypeScript, React 19, Vite 6, Tailwind CSS v4, Vitest (Node 22).
-  - **Dev-only server**: `src/server/` (Hono) is used for `npm run dev` HMR and Vitest proxy tests; production runs the compiled Go binary.
 - **Git Author**: configured locally via git config; do not record personal email addresses, hostnames, tailnet names, home paths, or mailbox addresses in this repo.
 
 ## Verification Gate
@@ -30,7 +29,7 @@ Run `make clean` after verifying the binary if you want to clear `internal/serve
   ```
 
 ## Cutting a Release (for Quartz users & GitHub Releases)
-1. Bump `"version"` in `package.json`, fallback `AppVersion` in `internal/server/config.go`, and `APP_VERSION` in `src/server/config.ts`.
+1. Bump `"version"` in `package.json` and fallback `AppVersion` in `internal/server/config.go`.
 2. Pass the verification gate, commit, and push `main`.
 3. Tag and push:
    ```bash

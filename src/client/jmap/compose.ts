@@ -425,7 +425,7 @@ export async function saveDraft(
   // prior draft ID in one Email/set call rather than calling `update`.
   const res = await client.call(
     buildDraftOnlyCalls(client.accountId, from, draftsId, payload, htmlBody, payload.replaceDraftId),
-    [JMAP_CORE, JMAP_MAIL, JMAP_SUBMISSION],
+    [JMAP_CORE, JMAP_MAIL],
     undefined,
     undefined,
     false,

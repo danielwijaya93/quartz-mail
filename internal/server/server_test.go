@@ -515,3 +515,214 @@ func TestProxyBootstrapCachingUploadDownloadSSE(t *testing.T) {
 		t.Fatal("expected upstream SSE request to be canceled when client disconnected")
 	}
 }
+
+func TestRootBasePath(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/jmap":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"capabilities":    map[string]any{},
+				"accounts":        map[string]any{},
+				"primaryAccounts": map[string]string{},
+				"username":        "user@example.com",
+				"apiUrl":          "http://127.0.0.1:8080/jmap/api",
+				"downloadUrl":     "http://127.0.0.1:8080/jmap/download/{accountId}/{blobId}/{name}?type={type}",
+				"uploadUrl":       "http://127.0.0.1:8080/jmap/upload/{accountId}",
+				"eventSourceUrl":  "http://127.0.0.1:8080/jmap/events{?types,closeafter,ping}",
+				"state":           "s1",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	memFS := fstest.MapFS{
+		"index.html":        {Data: []byte("<!doctype html><html><head><title>QM</title></head><body>ok</body></html>")},
+		"assets/app-123.js": {Data: []byte("console.log('root-ok')")},
+	}
+	srv := NewWithAssets(testConfig(func(c *ServerConfig) {
+		c.BasePath = ""
+		c.StalwartInternalURL = upstream.URL
+	}), memFS)
+
+	// GET /
+	rootReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	rootRec := httptest.NewRecorder()
+	srv.ServeHTTP(rootRec, rootReq)
+	if rootRec.Code != http.StatusOK {
+		t.Fatalf("GET / expected 200, got %d", rootRec.Code)
+	}
+	body := rootRec.Body.String()
+	if !strings.Contains(body, `window.__QM_BASE_PATH__="";`) || !strings.Contains(body, `<base href="/" />`) {
+		t.Fatalf("expected injected root base path in index.html, got: %s", body)
+	}
+
+	// GET /healthz and HEAD /healthz
+	hzGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	hzGetRec := httptest.NewRecorder()
+	srv.ServeHTTP(hzGetRec, hzGet)
+	if hzGetRec.Code != http.StatusOK || !strings.Contains(hzGetRec.Body.String(), `"ok":true`) {
+		t.Fatalf("GET /healthz unexpected: %d %q", hzGetRec.Code, hzGetRec.Body.String())
+	}
+
+	hzHead := httptest.NewRequest(http.MethodHead, "http://127.0.0.1/healthz", nil)
+	hzHeadRec := httptest.NewRecorder()
+	srv.ServeHTTP(hzHeadRec, hzHead)
+	if hzHeadRec.Code != http.StatusOK || hzHeadRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /healthz unexpected: %d len=%d", hzHeadRec.Code, hzHeadRec.Body.Len())
+	}
+
+	// GET /api/bootstrap
+	bootReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/bootstrap", nil)
+	bootReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	bootRec := httptest.NewRecorder()
+	srv.ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/bootstrap expected 200, got %d: %s", bootRec.Code, bootRec.Body.String())
+	}
+	var boot BootstrapResponse
+	if err := json.NewDecoder(bootRec.Body).Decode(&boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot.Session.APIURL != "/api/jmap/api" || boot.Config.BasePath != "" {
+		t.Fatalf("unexpected root bootstrap: apiUrl=%q basePath=%q", boot.Session.APIURL, boot.Config.BasePath)
+	}
+
+	// GET /assets/app-123.js with ETag + 304 + HEAD
+	assetReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/assets/app-123.js", nil)
+	assetRec := httptest.NewRecorder()
+	srv.ServeHTTP(assetRec, assetReq)
+	etag := assetRec.Header().Get("ETag")
+	if assetRec.Code != http.StatusOK || etag == "" || !strings.Contains(assetRec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("unexpected asset response: code=%d etag=%q cc=%q", assetRec.Code, etag, assetRec.Header().Get("Cache-Control"))
+	}
+
+	notModReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/assets/app-123.js", nil)
+	notModReq.Header.Set("If-None-Match", etag)
+	notModRec := httptest.NewRecorder()
+	srv.ServeHTTP(notModRec, notModReq)
+	if notModRec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", notModRec.Code)
+	}
+
+	headAssetReq := httptest.NewRequest(http.MethodHead, "http://127.0.0.1/assets/app-123.js", nil)
+	headAssetRec := httptest.NewRecorder()
+	srv.ServeHTTP(headAssetRec, headAssetReq)
+	if headAssetRec.Code != http.StatusOK || headAssetRec.Body.Len() != 0 {
+		t.Fatalf("HEAD asset unexpected: code=%d len=%d", headAssetRec.Code, headAssetRec.Body.Len())
+	}
+}
+
+func TestLoadConfigValidationAndAliases(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "jmap.password")
+	if err := os.WriteFile(pwFile, []byte("test-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTZ_MAIL_PASSWORD", "")
+	t.Setenv("QUARTZ_MAIL_PASSWORD_FILE", pwFile)
+	t.Setenv("QUARTZ_MAIL_USERNAME", "user@example.com")
+	t.Setenv("PORT", "")
+
+	if _, _, err := LoadConfig([]string{"--unknown-flag=1"}); err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+	if _, _, err := LoadConfig([]string{"--port"}); err == nil {
+		t.Fatal("expected error for flag missing value")
+	}
+	for _, badPort := range []string{"0", "-1", "65536", "notanumber"} {
+		if _, _, err := LoadConfig([]string{"--port=" + badPort}); err == nil {
+			t.Fatalf("expected error for invalid port %q", badPort)
+		}
+	}
+
+	t.Setenv("QUARTZ_MAIL_USERNAME", "")
+	if _, _, err := LoadConfig(nil); err == nil {
+		t.Fatal("expected error when username is unset")
+	}
+
+	// CSV aliases with empty email after colon should be skipped
+	csv := ParseAliases("empty:,good:good@example.com", "user@example.com", "example.com")
+	if len(csv) != 1 || csv[0].Shorthand != "good" || csv[0].Email != "good@example.com" {
+		t.Fatalf("expected empty-email alias to be skipped, got %+v", csv)
+	}
+}
+
+func TestCSRFMultiValueForwardedHost(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+	req.Host = "127.0.0.1:8505"
+	req.Header.Set("X-Forwarded-Host", "laptop.tail999.ts.net, proxy.internal")
+	req.Header.Set("Origin", "https://laptop.tail999.ts.net")
+	if !IsSameOriginRequest(req) {
+		t.Fatal("expected multi-value X-Forwarded-Host first entry to match Origin")
+	}
+
+	reqBad := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+	reqBad.Host = "127.0.0.1:8505"
+	reqBad.Header.Set("X-Forwarded-Host", "laptop.tail999.ts.net, proxy.internal")
+	reqBad.Header.Set("Origin", "https://proxy.internal")
+	if IsSameOriginRequest(reqBad) {
+		t.Fatal("expected Origin matching second X-Forwarded-Host entry to be rejected")
+	}
+}
+
+func TestSessionDiscoveryDecoupledFromFirstCallerCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"capabilities":    map[string]any{},
+			"accounts":        map[string]any{},
+			"primaryAccounts": map[string]string{},
+			"username":        "user@example.com",
+			"apiUrl":          "http://127.0.0.1:8080/jmap/api",
+			"state":           "s1",
+		})
+	}))
+	defer upstream.Close()
+
+	p := newJmapProxy(testConfig(func(c *ServerConfig) {
+		c.StalwartInternalURL = upstream.URL
+	}))
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := p.getUpstreamSession(ctx1, false)
+		errCh1 <- err
+	}()
+
+	<-started
+
+	type res2 struct {
+		sess *upstreamSessionCache
+		err  error
+	}
+	resCh2 := make(chan res2, 1)
+	go func() {
+		s, err := p.getUpstreamSession(context.Background(), false)
+		resCh2 <- res2{s, err}
+	}()
+
+	// Give caller 2 a moment to coalesce onto inFlight, then cancel caller 1
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+	if err := <-errCh1; err == nil {
+		t.Fatal("expected caller 1 to fail with context.Canceled")
+	}
+
+	close(release)
+	r2 := <-resCh2
+	if r2.err != nil || r2.sess == nil || r2.sess.raw.State != "s1" {
+		t.Fatalf("expected caller 2 to succeed despite caller 1 cancel, got sess=%+v err=%v", r2.sess, r2.err)
+	}
+}
