@@ -23,6 +23,12 @@ type Server struct {
 	cfg     ServerConfig
 	handler http.Handler
 	proxy   *jmapProxy
+	webPush *WebPushManager
+}
+
+// WebPush returns the server's WebPushManager (nil if initialization failed).
+func (s *Server) WebPush() *WebPushManager {
+	return s.webPush
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -53,6 +59,7 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 	}
 
 	proxy := newJmapProxy(cfg)
+	webPush, _ := NewWebPushManager(cfg.JmapUsername, "")
 	basePath := cfg.BasePath
 
 	apiMux := http.NewServeMux()
@@ -61,6 +68,11 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 	apiMux.HandleFunc("POST "+basePath+"/api/jmap/upload/{accountId}", proxy.handleJmapUpload)
 	apiMux.HandleFunc("GET "+basePath+"/api/jmap/download/{accountId}/{blobId}/{name}", proxy.handleJmapDownload)
 	apiMux.HandleFunc("GET "+basePath+"/api/jmap/events", proxy.handleJmapEvents)
+	if webPush != nil {
+		apiMux.HandleFunc("GET "+basePath+"/api/push/vapid-key", webPush.HandleVAPIDKey)
+		apiMux.HandleFunc("POST "+basePath+"/api/push/subscribe", webPush.HandleSubscribe)
+		apiMux.HandleFunc("POST "+basePath+"/api/push/unsubscribe", webPush.HandleUnsubscribe)
+	}
 
 	apiChain := TailnetIdentityMiddleware(&cfg, CSRFMiddleware("/api/jmap/api", apiMux))
 
@@ -87,6 +99,44 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 		}
 	})
 
+	rootMux.HandleFunc(basePath+"/manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		scope := basePath + "/"
+		manifest := map[string]any{
+			"name":             "Quartz Mail",
+			"short_name":       "Quartz Mail",
+			"description":      "Fast, agent-native JMAP webmail",
+			"start_url":        scope,
+			"scope":            scope,
+			"display":          "standalone",
+			"background_color": "#0f172a",
+			"theme_color":      "#2563eb",
+			"icons": []map[string]string{
+				{
+					"src":     scope + "icons/icon-192.png",
+					"sizes":   "192x192",
+					"type":    "image/png",
+					"purpose": "any maskable",
+				},
+				{
+					"src":     scope + "icons/icon-512.png",
+					"sizes":   "512x512",
+					"type":    "image/png",
+					"purpose": "any maskable",
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_ = json.NewEncoder(w).Encode(manifest)
+		}
+	})
+
 	rootMux.Handle(basePath+"/api/", apiChain)
 
 	staticHandler := newStaticHandler(basePath, cfg.ClientDistDir, embedded)
@@ -100,6 +150,7 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 		cfg:     cfg,
 		handler: securityHeadersMiddleware(rootMux),
 		proxy:   proxy,
+		webPush: webPush,
 	}
 }
 

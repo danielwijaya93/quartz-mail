@@ -53,6 +53,78 @@ export function getNotificationState(): NotificationState {
   return 'disabled';
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    out[i] = rawData.charCodeAt(i);
+  }
+  return out;
+}
+
+export function registerServiceWorker(): void {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        if (getNotificationState() === 'enabled') {
+          void ensurePushSubscription(reg);
+        }
+      })
+      .catch(() => {});
+  });
+}
+
+async function ensurePushSubscription(reg?: ServiceWorkerRegistration): Promise<void> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    return;
+  }
+  try {
+    const registration = reg ?? (await navigator.serviceWorker.ready);
+    const keyRes = await fetch('./api/push/vapid-key', { headers: { Accept: 'application/json' } });
+    if (!keyRes.ok) return;
+    const { publicKey } = (await keyRes.json()) as { publicKey?: string };
+    if (!publicKey) return;
+
+    let sub = await registration.pushManager.getSubscription();
+    if (!sub) {
+      sub = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+    await fetch('./api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sub.toJSON()),
+    });
+  } catch {
+    // Non-fatal: browser notifications still work when tab is open
+  }
+}
+
+async function removePushSubscription(): Promise<void> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const sub = await registration.pushManager.getSubscription();
+    if (!sub) return;
+    const endpoint = sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+    await fetch('./api/push/unsubscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 export async function toggleNotifications(): Promise<NotificationState> {
   if (typeof window === 'undefined' || typeof Notification === 'undefined') {
     return 'unsupported';
@@ -67,6 +139,7 @@ export async function toggleNotifications(): Promise<NotificationState> {
     } catch {
       // ignore
     }
+    await removePushSubscription();
     return 'disabled';
   }
   const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
@@ -76,6 +149,7 @@ export async function toggleNotifications(): Promise<NotificationState> {
     } catch {
       // ignore
     }
+    await ensurePushSubscription();
     return 'enabled';
   }
   return perm === 'denied' ? 'denied' : 'disabled';
@@ -92,7 +166,7 @@ export function showEmailNotification(opts: {
     const n = new Notification(opts.title, {
       body: opts.body,
       tag: opts.tag,
-      icon: buildFaviconDataUrl(false),
+      icon: './icons/icon-192.png',
     });
     n.onclick = () => {
       window.focus();
@@ -101,6 +175,19 @@ export function showEmailNotification(opts: {
     };
     return true;
   } catch {
+    // Android Chrome requires ServiceWorkerRegistration.showNotification
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) =>
+          reg.showNotification(opts.title, {
+            body: opts.body,
+            tag: opts.tag,
+            icon: './icons/icon-192.png',
+          }),
+        )
+        .catch(() => {});
+      return true;
+    }
     return false;
   }
 }

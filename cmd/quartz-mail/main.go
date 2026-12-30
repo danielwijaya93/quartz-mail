@@ -45,6 +45,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if cfg.StatusSocketPath != "" {
+		go func() {
+			if err := server.StartStatusSocket(ctx, cfg, app.WebPush()); err != nil {
+				fmt.Fprintf(os.Stderr, "status socket error: %v\n", err)
+			}
+		}()
+		fmt.Printf("quartz-mail status socket listening on %s\n", cfg.StatusSocketPath)
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

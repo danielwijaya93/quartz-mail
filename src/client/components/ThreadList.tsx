@@ -2,7 +2,6 @@ import { memo, useCallback } from 'react';
 import {
   Archive,
   ArchiveRestore,
-  Clock,
   Mail,
   MailOpen,
   Paperclip,
@@ -12,7 +11,8 @@ import {
 } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { ThreadSummary } from '../../shared/jmap-types.js';
-import { getAwaitingReplyAlias, resolveDisplayContact } from '../utils/contacts.js';
+import { WORKFLOW_STATUS_META } from '../../shared/workflow.js';
+import { resolveDisplayContact } from '../utils/contacts.js';
 import { cleanPreviewSnippet, formatListTime } from '../utils/format.js';
 import { getListPlaceholder } from '../utils/listState.js';
 
@@ -53,7 +53,7 @@ const ThreadRow = memo(function ThreadRow({
     .map((p) => resolveDisplayContact(p, config).shorthand)
     .slice(0, 3);
   const participantStr = participantLabels.length > 0 ? participantLabels.join(', ') : '(unknown)';
-  const awaitingAlias = getAwaitingReplyAlias(thread.latestFrom, thread.latestTo, config);
+  const workflowMeta = thread.workflowStatus ? WORKFLOW_STATUS_META[thread.workflowStatus] : null;
   const snippet = thread.preview ? cleanPreviewSnippet(thread.preview) : '';
 
   const rowBg = isSelected
@@ -109,16 +109,26 @@ const ThreadRow = memo(function ThreadRow({
           )}
         </div>
 
-        {/* Subject — 1-line body snippet + Awaiting reply badge */}
+        {/* Subject — 1-line body snippet + Workflow badges */}
         <div className="flex-1 min-w-0 flex items-center gap-1.5 text-sm">
-          {awaitingAlias && (
+          {workflowMeta ? (
             <span
-              title={`Waiting for reply from ${awaitingAlias.shorthand}`}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[10px] font-medium shrink-0"
+              title={`JMAP keyword: ${workflowMeta.keyword}`}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${workflowMeta.pillClass}`}
             >
-              <Clock className="w-2.5 h-2.5" />
-              Awaiting reply
+              <span className={`w-1.5 h-1.5 rounded-full ${workflowMeta.dotClass}`} />
+              {workflowMeta.label}
             </span>
+          ) : (
+            thread.hasProgressDraft && (
+              <span
+                title="Live agent progress draft ($draft + qz-progress)"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[10px] font-semibold shrink-0"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                Live
+              </span>
+            )
           )}
           <span
             className={`truncate max-w-[45%] shrink-0 ${
@@ -225,10 +235,12 @@ const ThreadRow = memo(function ThreadRow({
                   {thread.visibleEmailCount}
                 </span>
               )}
-              {awaitingAlias && (
-                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[10px] font-medium shrink-0">
-                  <Clock className="w-2.5 h-2.5" />
-                  Awaiting
+              {workflowMeta && (
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${workflowMeta.pillClass}`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${workflowMeta.dotClass}`} />
+                  {workflowMeta.shortLabel}
                 </span>
               )}
             </div>

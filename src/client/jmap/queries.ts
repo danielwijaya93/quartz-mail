@@ -6,6 +6,12 @@ import type {
   Thread,
   ThreadSummary,
 } from '../../shared/jmap-types.js';
+import { isProgressDraft, PROGRESS_DRAFT_KEYWORD } from '../../shared/progress.js';
+import {
+  extractWorkflowStatus,
+  WORKFLOW_STATUSES,
+  type WorkflowStatus,
+} from '../../shared/workflow.js';
 import type { JmapClient } from './client.js';
 
 export interface CacheStore<K, V> {
@@ -29,12 +35,19 @@ export interface LightweightMember {
 
 export interface ThreadListFilter {
   mailboxId?: string;
+  excludeProgressDrafts?: boolean;
   onlyStarred?: boolean;
+  workflowStatus?: WorkflowStatus;
   onlyUnread?: boolean;
   onlyAttachments?: boolean;
   fromEmail?: string;
   contactEmail?: string;
   searchText?: string;
+}
+
+export interface SidebarCounts {
+  workflowCountByStatus: Record<WorkflowStatus, number>;
+  draftsCount: number;
 }
 
 export interface ThreadListResult {
@@ -96,7 +109,9 @@ const CONVERSATION_META_PROPS = [
 export function buildJmapFilter(filter: ThreadListFilter, excludedMailboxIds: string[]): Record<string, unknown> {
   const conditions: Record<string, unknown>[] = [];
   if (filter.mailboxId) conditions.push({ inMailbox: filter.mailboxId });
+  if (filter.excludeProgressDrafts) conditions.push({ notKeyword: PROGRESS_DRAFT_KEYWORD });
   if (filter.onlyStarred) conditions.push({ hasKeyword: '$flagged' });
+  if (filter.workflowStatus) conditions.push({ hasKeyword: filter.workflowStatus });
   if (filter.onlyUnread) conditions.push({ notKeyword: '$seen' });
   if (filter.onlyAttachments) conditions.push({ hasAttachment: true });
   if (filter.contactEmail) {
@@ -210,7 +225,9 @@ export function buildThreadSummary(
     isUnread,
     isStarred,
     hasAttachment,
+    hasProgressDraft: visibleMembers.some((m) => isProgressDraft(m)),
     mailboxIds: mergedMailboxes,
+    workflowStatus: extractWorkflowStatus(visibleMembers),
   };
 }
 
@@ -225,13 +242,18 @@ export async function fetchThreadList(
 ): Promise<ThreadListResult> {
   const trashId = mailboxes.find((m) => m.role === 'trash')?.id;
   const junkId = mailboxes.find((m) => m.role === 'junk')?.id;
+  const draftsId = mailboxes.find((m) => m.role === 'drafts')?.id;
   const viewingTrashOrJunk =
     (filter.mailboxId && (filter.mailboxId === trashId || filter.mailboxId === junkId)) || false;
+  const effectiveFilter: ThreadListFilter =
+    draftsId && filter.mailboxId === draftsId
+      ? { ...filter, excludeProgressDrafts: true }
+      : filter;
 
   const excludedIds = viewingTrashOrJunk ? [] : [trashId, junkId].filter((id): id is string => Boolean(id));
   const excludedSet = new Set(excludedIds);
 
-  const jmapFilter = buildJmapFilter(filter, excludedIds);
+  const jmapFilter = buildJmapFilter(effectiveFilter, excludedIds);
 
   // Roundtrip 1: Email/query -> Email/get (50 reps) -> Thread/get (50 threads)
   const res = await client.call(
@@ -383,10 +405,10 @@ export async function fetchConversation(
   const byId = new Map(eList.map((e) => [e.id, e]));
   const ordered = order.map((id) => byId.get(id)).filter((e): e is EmailFull => Boolean(e));
 
-  // Expand unread messages + always expand the latest message + any preserved expanded IDs
+  // Expand unread messages, live progress drafts, the latest message, and any preserved expanded IDs
   const expandedIds = new Set<string>();
   for (const email of ordered) {
-    if (!email.keywords['$seen'] || extraExpandIds?.has(email.id)) {
+    if (!email.keywords['$seen'] || isProgressDraft(email) || extraExpandIds?.has(email.id)) {
       expandedIds.add(email.id);
     }
   }
@@ -443,4 +465,68 @@ export async function fetchEmailBodies(
     result.set(item.id, item.bodyValues ?? {});
   }
   return result;
+}
+
+/**
+ * Fetches exact server-side counts for all 4 agent workflow statuses (excluding Trash/Junk)
+ * and user-authored Drafts (excluding live `$draft + qz-progress` cards) in one JMAP roundtrip.
+ */
+export async function fetchSidebarCounts(
+  client: JmapClient,
+  mailboxes: Mailbox[],
+  signal?: AbortSignal,
+): Promise<SidebarCounts> {
+  const trashId = mailboxes.find((m) => m.role === 'trash')?.id;
+  const junkId = mailboxes.find((m) => m.role === 'junk')?.id;
+  const draftsId = mailboxes.find((m) => m.role === 'drafts')?.id;
+  const excludedIds = [trashId, junkId].filter((id): id is string => Boolean(id));
+
+  const calls: [string, Record<string, unknown>, string][] = WORKFLOW_STATUSES.map((status) => [
+    'Email/query',
+    {
+      accountId: client.accountId,
+      filter: buildJmapFilter({ workflowStatus: status }, excludedIds),
+      collapseThreads: true,
+      limit: 0,
+      calculateTotal: true,
+    },
+    `wf:${status}`,
+  ]);
+
+  if (draftsId) {
+    calls.push([
+      'Email/query',
+      {
+        accountId: client.accountId,
+        filter: buildJmapFilter({ mailboxId: draftsId, excludeProgressDrafts: true }, []),
+        collapseThreads: false,
+        limit: 0,
+        calculateTotal: true,
+      },
+      'drafts',
+    ]);
+  }
+
+  const res = await client.call(calls, undefined, signal);
+  const workflowCountByStatus: Record<WorkflowStatus, number> = {
+    'qz-running': 0,
+    'qz-needs-approval': 0,
+    'qz-done': 0,
+    'qz-error': 0,
+  };
+  let draftsCount = 0;
+
+  for (const [, payload, tag] of res.methodResponses) {
+    const total = (payload as { total?: number } | undefined)?.total ?? 0;
+    if (tag === 'drafts') {
+      draftsCount = total;
+    } else if (tag.startsWith('wf:')) {
+      const st = tag.slice(3) as WorkflowStatus;
+      if (st in workflowCountByStatus) {
+        workflowCountByStatus[st] = total;
+      }
+    }
+  }
+
+  return { workflowCountByStatus, draftsCount };
 }

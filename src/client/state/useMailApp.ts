@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailFull, Identity, Mailbox, ThreadSummary } from '../../shared/jmap-types.js';
+import { isProgressDraft } from '../../shared/progress.js';
+import {
+  applyWorkflowStatusToKeywords,
+  buildWorkflowKeywordPatch,
+  WORKFLOW_STATUS_META,
+  type WorkflowStatus,
+} from '../../shared/workflow.js';
 import { applyMailboxDelta, fetchBootstrap, isAbortError, JmapClient } from '../jmap/client.js';
 import { saveDraft, sendEmail, type ComposePayload } from '../jmap/compose.js';
 import {
   fetchConversation,
   fetchEmailBodies,
+  fetchSidebarCounts,
   fetchThreadList,
   type LightweightMember,
   type ThreadListFilter,
@@ -17,6 +25,7 @@ import { decodeHashRoute, encodeHashRoute } from '../utils/routing.js';
 export type NavTarget =
   | { kind: 'mailbox'; mailboxId: string }
   | { kind: 'starred' }
+  | { kind: 'workflow'; status: WorkflowStatus }
   | { kind: 'contact'; email: string; shorthand: string };
 
 export interface ToastState {
@@ -65,6 +74,13 @@ export function useMailApp() {
   const [pendingPermanentDelete, setPendingPermanentDelete] = useState<string[] | null>(null);
   const [sseStatus, setSseStatus] = useState<SseStatus>('connecting');
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [workflowCountByStatus, setWorkflowCountByStatus] = useState<Record<WorkflowStatus, number>>({
+    'qz-running': 0,
+    'qz-needs-approval': 0,
+    'qz-done': 0,
+    'qz-error': 0,
+  });
+  const [draftsCount, setDraftsCount] = useState(0);
 
   const memberCacheRef = useRef<LruCache<string, LightweightMember>>(new LruCache(MEMBER_CACHE_MAX));
   const bodyCacheRef = useRef<LruCache<string, EmailFull['bodyValues']>>(new LruCache(BODY_CACHE_MAX));
@@ -147,19 +163,31 @@ export function useMailApp() {
     return counts;
   }, [config, inboxThreadsSnapshot, mailboxes, nav, onlyAttachments, onlyUnread, searchQuery, threads]);
 
+  const refreshSidebarCounts = useCallback(async (c: JmapClient, mbs: Mailbox[]) => {
+    try {
+      const counts = await fetchSidebarCounts(c, mbs);
+      setWorkflowCountByStatus(counts.workflowCountByStatus);
+      setDraftsCount(counts.draftsCount);
+    } catch {
+      // Keep last known counts on transient error
+    }
+  }, []);
+
   const buildFilter = useCallback(
     (target: NavTarget | null, unread: boolean, att: boolean, search = ''): ThreadListFilter => {
       const f: ThreadListFilter = {};
       const trimmedSearch = search.trim();
       if (trimmedSearch) {
         f.searchText = trimmedSearch;
-        // When searching from a Contact or Starred view, keep that scope;
+        // When searching from a Contact, Starred, or Workflow view, keep that scope;
         // when searching from a regular mailbox, search across all non-Trash/non-Junk mail.
         if (target?.kind === 'starred') f.onlyStarred = true;
+        if (target?.kind === 'workflow') f.workflowStatus = target.status;
         if (target?.kind === 'contact') f.contactEmail = target.email;
       } else {
         if (target?.kind === 'mailbox') f.mailboxId = target.mailboxId;
         if (target?.kind === 'starred') f.onlyStarred = true;
+        if (target?.kind === 'workflow') f.workflowStatus = target.status;
         if (target?.kind === 'contact') f.contactEmail = target.email;
       }
       if (unread) f.onlyUnread = true;
@@ -463,6 +491,7 @@ export function useMailApp() {
         const initialNav: NavTarget | null = decoded.nav ?? (inbox ? { kind: 'mailbox', mailboxId: inbox.id } : null);
 
         bootstrappedRef.current = true;
+        refreshSidebarCounts(jmapClient, mbs).catch(() => {});
         if (initialNav) {
           setNav(initialNav);
           await loadThreads(jmapClient, initialNav, mbs, false, false, false, '');
@@ -482,7 +511,7 @@ export function useMailApp() {
     return () => {
       cancelled = true;
     };
-  }, [bootAttempt, loadThreads, openThreadWithClient]);
+  }, [bootAttempt, loadThreads, openThreadWithClient, refreshSidebarCounts]);
 
   // Sync URL hash whenever nav or activeThreadId changes
   useEffect(() => {
@@ -510,6 +539,7 @@ export function useMailApp() {
         (!curNav ||
           targetNav.kind !== curNav.kind ||
           (targetNav.kind === 'mailbox' && curNav.kind === 'mailbox' && targetNav.mailboxId !== curNav.mailboxId) ||
+          (targetNav.kind === 'workflow' && curNav.kind === 'workflow' && targetNav.status !== curNav.status) ||
           (targetNav.kind === 'contact' && curNav.kind === 'contact' && targetNav.email !== curNav.email));
 
       if (navChanged && targetNav) {
@@ -553,7 +583,7 @@ export function useMailApp() {
 
       const unreadNewIds =
         document.visibilityState === 'visible'
-          ? newlyArrived.filter((e) => !e.keywords['$seen']).map((e) => e.id)
+          ? newlyArrived.filter((e) => !e.keywords['$seen'] && !isProgressDraft(e)).map((e) => e.id)
           : [];
 
       if (unreadNewIds.length > 0) {
@@ -659,6 +689,9 @@ export function useMailApp() {
           if (shouldReloadConversation && activeThreadIdRef.current) {
             await syncOpenConversation(activeThreadIdRef.current);
           }
+          await refreshSidebarCounts(client, mbs);
+        } else if (hasMailboxEvent) {
+          await refreshSidebarCounts(client, mbs);
         }
       } catch {
         // Silent background sync error
@@ -686,7 +719,7 @@ export function useMailApp() {
       if (debounceTimer) clearTimeout(debounceTimer);
       stream.stop();
     };
-  }, [client, loadThreads, refreshMailboxes]);
+  }, [client, loadThreads, refreshMailboxes, refreshSidebarCounts]);
 
   // Reload list when nav or filter pills or search change
   const navigateTo = useCallback(
@@ -739,7 +772,10 @@ export function useMailApp() {
     if (!client) return;
     memberCacheRef.current.clear();
     const mbs = await refreshMailboxes(client);
-    await loadThreads(client, navRef.current, mbs, onlyUnreadRef.current, onlyAttachmentsRef.current, false, searchQueryRef.current);
+    await Promise.all([
+      loadThreads(client, navRef.current, mbs, onlyUnreadRef.current, onlyAttachmentsRef.current, false, searchQueryRef.current),
+      refreshSidebarCounts(client, mbs),
+    ]);
     if (activeThreadIdRef.current) {
       const { emails } = await fetchConversation(
         client,
@@ -749,7 +785,7 @@ export function useMailApp() {
       );
       setConversation(emails);
     }
-  }, [client, loadThreads, refreshMailboxes]);
+  }, [client, loadThreads, refreshMailboxes, refreshSidebarCounts]);
 
   // Snapshot previous mailboxIds per email for Undo support
   const snapshotMailboxes = useCallback(
@@ -852,6 +888,62 @@ export function useMailApp() {
     [activeThreadId, client, manualRefresh, showToast, threads],
   );
 
+  const setThreadWorkflowStatus = useCallback(
+    async (threadId: string, nextStatus: WorkflowStatus | null) => {
+      if (!client) return;
+      const t = threads.find((x) => x.threadId === threadId);
+      const emailIds =
+        t?.emailIds ?? (activeThreadId === threadId ? conversation.map((e) => e.id) : []);
+      const targetEmailId =
+        t?.representativeEmailId ??
+        (activeThreadId === threadId ? conversation[conversation.length - 1]?.id : undefined);
+      if (emailIds.length === 0 || !targetEmailId) return;
+
+      const patch = buildWorkflowKeywordPatch(emailIds, targetEmailId, nextStatus);
+      for (const eid of emailIds) {
+        const cached = memberCacheRef.current.get(eid);
+        if (cached) {
+          cached.keywords = applyWorkflowStatusToKeywords(
+            cached.keywords,
+            eid === targetEmailId ? nextStatus : null,
+          );
+        }
+      }
+
+      const viewingMismatchedWorkflow = nav?.kind === 'workflow' && nav.status !== nextStatus;
+      setThreads((prev) =>
+        viewingMismatchedWorkflow
+          ? prev.filter((x) => x.threadId !== threadId)
+          : prev.map((x) => (x.threadId === threadId ? { ...x, workflowStatus: nextStatus } : x)),
+      );
+      setInboxThreadsSnapshot((prev) =>
+        prev.map((x) => (x.threadId === threadId ? { ...x, workflowStatus: nextStatus } : x)),
+      );
+      if (activeThreadId === threadId) {
+        setConversation((prev) =>
+          prev.map((e) => ({
+            ...e,
+            keywords: applyWorkflowStatusToKeywords(
+              e.keywords,
+              e.id === targetEmailId ? nextStatus : null,
+            ),
+          })),
+        );
+      }
+
+      try {
+        await client.updateEmails(patch);
+        showToast(
+          nextStatus ? `Status set to ${WORKFLOW_STATUS_META[nextStatus].label}` : 'Workflow status cleared',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to update workflow status');
+        manualRefresh();
+      }
+    },
+    [activeThreadId, client, conversation, manualRefresh, nav, showToast, threads],
+  );
+
   const toggleStarMessage = useCallback(
     async (emailId: string) => {
       if (!client) return;
@@ -885,7 +977,11 @@ export function useMailApp() {
       const patch: Record<string, Record<string, unknown>> = {};
       for (const t of targets) {
         for (const eid of t.emailIds) {
-          const updateObj: Record<string, unknown> = { [`mailboxIds/${archiveMb.id}`]: true };
+          const updateObj: Record<string, unknown> = {
+            [`mailboxIds/${archiveMb.id}`]: true,
+            'keywords/qz-done': null,
+            'keywords/qz-error': null,
+          };
           if (inboxMb) updateObj[`mailboxIds/${inboxMb.id}`] = null;
           patch[eid] = updateObj;
         }
@@ -904,6 +1000,7 @@ export function useMailApp() {
       try {
         await client.updateEmails(patch);
         await refreshMailboxesIfSseDisconnected(client);
+        refreshSidebarCounts(client, mailboxes).catch(() => {});
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to archive');
         manualRefresh();
@@ -915,6 +1012,7 @@ export function useMailApp() {
       mailboxes,
       manualRefresh,
       refreshMailboxesIfSseDisconnected,
+      refreshSidebarCounts,
       restorePreviousMailboxes,
       showToast,
       snapshotMailboxes,
@@ -1099,18 +1197,21 @@ export function useMailApp() {
       if (!client || !config) throw new Error('Not connected');
       const draftId = await saveDraft(client, mailboxes, identities, config.accountEmail, payload);
       refreshMailboxesIfSseDisconnected(client).catch(() => {});
+      refreshSidebarCounts(client, mailboxes).catch(() => {});
       return draftId;
     },
-    [client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected],
+    [client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected, refreshSidebarCounts],
   );
 
   const handleDiscardDraft = useCallback(
     async (draftId: string): Promise<void> => {
       if (!client) throw new Error('Not connected');
+      setConversation((prev) => prev.filter((e) => e.id !== draftId));
       await client.updateEmails({}, [draftId]);
       refreshMailboxesIfSseDisconnected(client).catch(() => {});
+      refreshSidebarCounts(client, mailboxes).catch(() => {});
     },
-    [client, refreshMailboxesIfSseDisconnected],
+    [client, mailboxes, refreshMailboxesIfSseDisconnected, refreshSidebarCounts],
   );
 
   return {
@@ -1135,6 +1236,8 @@ export function useMailApp() {
     loadingMore,
     loadMoreThreads,
     unreadCountByContact,
+    workflowCountByStatus,
+    draftsCount,
     selectedThreadIds,
     setSelectedThreadIds,
     focusedIndex,
@@ -1166,6 +1269,7 @@ export function useMailApp() {
     mutateThreadsRead,
     toggleStarThread,
     toggleStarMessage,
+    setThreadWorkflowStatus,
     archiveThreads,
     moveThreadsToInbox,
     trashThreads,

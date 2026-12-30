@@ -1,5 +1,6 @@
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { Mailbox } from '../../shared/jmap-types.js';
+import { isWorkflowStatus } from '../../shared/workflow.js';
 import type { NavTarget } from '../state/useMailApp.js';
 
 const KNOWN_ROLES = new Set(['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash']);
@@ -12,6 +13,8 @@ export function encodeHashRoute(
   let navPart = 'inbox';
   if (nav?.kind === 'starred') {
     navPart = 'starred';
+  } else if (nav?.kind === 'workflow') {
+    navPart = `status/${encodeURIComponent(nav.status)}`;
   } else if (nav?.kind === 'contact') {
     navPart = `contact/${encodeURIComponent(nav.shorthand)}`;
   } else if (nav?.kind === 'mailbox') {
@@ -44,6 +47,11 @@ export function decodeHashRoute(
   let nav: NavTarget | null = null;
   if (navRaw === 'starred') {
     nav = { kind: 'starred' };
+  } else if (navRaw.startsWith('status/')) {
+    const status = safeDecode(navRaw.slice('status/'.length));
+    if (isWorkflowStatus(status)) {
+      nav = { kind: 'workflow', status };
+    }
   } else if (navRaw.startsWith('contact/')) {
     const shorthand = safeDecode(navRaw.slice('contact/'.length));
     const alias = config.aliases.find((a) => a.shorthand.toLowerCase() === shorthand.toLowerCase());

@@ -1,3 +1,5 @@
+import type { WorkflowStatus } from './workflow.js';
+
 export const JMAP_CORE = 'urn:ietf:params:jmap:core';
 export const JMAP_MAIL = 'urn:ietf:params:jmap:mail';
 export const JMAP_SUBMISSION = 'urn:ietf:params:jmap:submission';
@@ -93,7 +95,9 @@ export interface ThreadSummary {
   isUnread: boolean;
   isStarred: boolean;
   hasAttachment: boolean;
+  hasProgressDraft: boolean;
   mailboxIds: Record<string, boolean>;
+  workflowStatus: WorkflowStatus | null;
 }
 
 export interface JmapInvocation {

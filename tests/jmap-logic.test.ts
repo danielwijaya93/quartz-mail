@@ -15,7 +15,6 @@ import {
 import { buildJmapFilter, buildThreadSummary, fetchThreadList, type LightweightMember } from '../src/client/jmap/queries.js';
 import {
   expandRecipientToken,
-  getAwaitingReplyAlias,
   parseRecipientList,
   resolveDisplayContact,
 } from '../src/client/utils/contacts.js';
@@ -341,10 +340,9 @@ describe('Thread summary Trash/Junk exclusion', () => {
     const summary = buildThreadSummary(sentRep, thread, members, new Set(['mb-trash', 'mb-junk']));
     expect(summary.latestFrom).toEqual([{ email: 'quartz@example.internal' }]);
     expect(summary.latestTo).toEqual([{ email: 'user@example.internal' }]);
-    expect(getAwaitingReplyAlias(summary.latestFrom, summary.latestTo, TEST_CONFIG)).toBeNull();
   });
 
-  it('does not show Awaiting reply when the only message is a draft', () => {
+  it('ignores drafts when computing latestFrom/latestTo', () => {
     const draftRep: EmailMetadata = {
       id: 'e-draft',
       threadId: 't-draft',
@@ -377,7 +375,6 @@ describe('Thread summary Trash/Junk exclusion', () => {
     const summary = buildThreadSummary(draftRep, thread, members, new Set(['mb-trash', 'mb-junk']));
     expect(summary.latestFrom).toBeUndefined();
     expect(summary.latestTo).toBeUndefined();
-    expect(getAwaitingReplyAlias(summary.latestFrom, summary.latestTo, TEST_CONFIG)).toBeNull();
   });
 });
 
@@ -565,29 +562,6 @@ describe('Wave 3 search, routing, agent inbox & formatting helpers', () => {
       nav: { kind: 'mailbox', mailboxId: 'm-custom' },
       threadId: null,
     });
-  });
-
-  it('detects awaiting reply alias only when me sent the latest message to a configured quick alias', () => {
-    const waiting = getAwaitingReplyAlias(
-      [{ email: 'user@example.internal' }],
-      [{ email: 'quartz@example.internal' }],
-      TEST_CONFIG,
-    );
-    expect(waiting?.shorthand).toBe('quartz');
-
-    const incoming = getAwaitingReplyAlias(
-      [{ email: 'quartz@example.internal' }],
-      [{ email: 'user@example.internal' }],
-      TEST_CONFIG,
-    );
-    expect(incoming).toBeNull();
-
-    const external = getAwaitingReplyAlias(
-      [{ email: 'user@example.internal' }],
-      [{ email: 'external@other.com' }],
-      TEST_CONFIG,
-    );
-    expect(external).toBeNull();
   });
 
   it('formats relative timestamps and linkifies plain-text URLs safely', () => {

@@ -8,15 +8,20 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Clock,
   Forward,
   Mail,
   Reply,
   ReplyAll,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailAddress, EmailBodyPart, EmailFull, Mailbox } from '../../shared/jmap-types.js';
+import { isProgressDraft } from '../../shared/progress.js';
+import {
+  extractWorkflowStatus,
+  WORKFLOW_STATUS_META,
+} from '../../shared/workflow.js';
 import type { JmapClient } from '../jmap/client.js';
 import {
   buildForwardContent,
@@ -24,10 +29,10 @@ import {
   type ComposePayload,
   type UploadedAttachment,
 } from '../jmap/compose.js';
-import { getAwaitingReplyAlias } from '../utils/contacts.js';
 import { getConversationPlaceholder } from '../utils/listState.js';
 import { ComposerForm } from './ComposerForm.js';
 import { MessageCard } from './MessageCard.js';
+import { ProgressDraftCard } from './ProgressDraftCard.js';
 
 interface ThreadViewProps {
   threadId: string;
@@ -56,6 +61,7 @@ interface ThreadViewProps {
   onToggleExpand: (emailId: string) => void;
   onExpandOrCollapseAll: () => void;
   onToggleStarMessage: (emailId: string) => void;
+  onClearWorkflowStatus?: () => void;
   onLoadFullBody: (emailId: string) => void;
   onEditDraft: (email: EmailFull) => void;
   onSend: (payload: ComposePayload) => Promise<void>;
@@ -94,6 +100,7 @@ export function ThreadView({
   onToggleExpand,
   onExpandOrCollapseAll,
   onToggleStarMessage,
+  onClearWorkflowStatus,
   onLoadFullBody,
   onEditDraft,
   onSend,
@@ -120,33 +127,34 @@ export function ThreadView({
     }
   }, [loading, threadId, emails.length]);
 
+  const progressDrafts = emails.filter((e) => isProgressDraft(e));
+  const regularEmails = emails.filter((e) => !isProgressDraft(e));
+  const latestNonDraft = [...regularEmails].reverse().find((e) => !e.keywords['$draft']);
+  const latest = latestNonDraft ?? regularEmails[regularEmails.length - 1] ?? emails[emails.length - 1];
+
   // Open inline reply when 'r' shortcut is pressed (only once per replyTrigger increment)
   useEffect(() => {
-    if (replyTrigger > 0 && replyTrigger !== lastReplyTriggerRef.current && emails.length > 0) {
+    if (replyTrigger > 0 && replyTrigger !== lastReplyTriggerRef.current && latest) {
       lastReplyTriggerRef.current = replyTrigger;
-      setReplyState({ mode: 'reply', target: emails[emails.length - 1]! });
+      setReplyState({ mode: 'reply', target: latest });
     }
-  }, [replyTrigger, emails]);
+  }, [replyTrigger, latest]);
 
-  const latest = emails[emails.length - 1];
-  const latestNonDraft = [...emails].reverse().find((e) => !e.keywords['$draft']);
   const subject = emails[0]?.subject?.trim() || '(no subject)';
-  const allExpanded = emails.length > 0 && emails.every((e) => expandedIds.has(e.id));
+  const allExpanded = regularEmails.length > 0 && regularEmails.every((e) => expandedIds.has(e.id));
   const conversationPlaceholder = getConversationPlaceholder({
     loading,
     error,
     hasEmails: emails.length > 0,
   });
-  const awaitingAlias = latestNonDraft
-    ? getAwaitingReplyAlias(latestNonDraft.from, latestNonDraft.to, config)
-    : null;
+  const currentWorkflowStatus = extractWorkflowStatus(emails);
 
   const canArchive = hasArchiveMailbox && currentRole !== 'archive';
   const canRestoreToInbox = currentRole === 'archive' || currentRole === 'trash';
 
-  // Collect mailbox chips for this thread
+  // Collect mailbox chips for this thread (excluding live qz-progress drafts so Drafts doesn't appear)
   const threadMailboxNames = mailboxes
-    .filter((mb) => emails.some((e) => e.mailboxIds[mb.id]))
+    .filter((mb) => regularEmails.some((e) => e.mailboxIds[mb.id]))
     .map((mb) => mb.name);
 
   const buildReplyInitials = (
@@ -291,17 +299,45 @@ export function ThreadView({
           </div>
         ) : (
           <div className="max-w-4xl mx-auto pb-16">
-            {/* Subject Header + Mailbox chips */}
-            <div className="px-4 sm:px-5 pt-5 pb-3 flex flex-wrap items-center gap-2.5 border-b border-[var(--border)]">
-              <h1 className="text-lg sm:text-xl font-medium text-[var(--fg)]">{subject}</h1>
-              {threadMailboxNames.map((name) => (
-                <span
-                  key={name}
-                  className="px-2 py-0.5 rounded text-xs font-medium bg-[var(--surface-hover)] text-[var(--fg-muted)]"
-                >
-                  {name}
-                </span>
-              ))}
+            {/* Subject Header + Mailbox chips + Automatic agent status badge */}
+            <div className="px-4 sm:px-5 pt-5 pb-3 border-b border-[var(--border)]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-lg sm:text-xl font-medium text-[var(--fg)]">{subject}</h1>
+                {currentWorkflowStatus && (() => {
+                  const meta = WORKFLOW_STATUS_META[currentWorkflowStatus];
+                  const canDismiss =
+                    Boolean(onClearWorkflowStatus) &&
+                    (currentWorkflowStatus === 'qz-done' || currentWorkflowStatus === 'qz-error');
+                  return (
+                    <span
+                      title={`Agent status (${meta.keyword})`}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${meta.pillClass}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
+                      {meta.label}
+                      {canDismiss && (
+                        <button
+                          type="button"
+                          onClick={onClearWorkflowStatus}
+                          title={`Clear ${meta.label} status`}
+                          aria-label={`Clear ${meta.label} status`}
+                          className="ml-0.5 -mr-1 p-0.5 rounded-full hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })()}
+                {threadMailboxNames.map((name) => (
+                  <span
+                    key={name}
+                    className="px-2 py-0.5 rounded text-xs font-medium bg-[var(--surface-hover)] text-[var(--fg-muted)]"
+                  >
+                    {name}
+                  </span>
+                ))}
+              </div>
             </div>
 
             {/* Stacked Messages with Gmail-style middle collapse for long threads */}
@@ -309,8 +345,8 @@ export function ThreadView({
               {(() => {
                 const canFoldMiddle =
                   !showMiddleCollapsed &&
-                  emails.length >= 6 &&
-                  emails.slice(1, -2).every((e) => !expandedIds.has(e.id));
+                  regularEmails.length >= 6 &&
+                  regularEmails.slice(1, -2).every((e) => !expandedIds.has(e.id));
 
                 const renderCard = (email: EmailFull, isLatest: boolean) => (
                   <div key={email.id} ref={isLatest ? latestRef : undefined}>
@@ -332,12 +368,14 @@ export function ThreadView({
                 );
 
                 if (!canFoldMiddle) {
-                  return emails.map((email, idx) => renderCard(email, idx === emails.length - 1));
+                  return regularEmails.map((email, idx) =>
+                    renderCard(email, idx === regularEmails.length - 1 && progressDrafts.length === 0),
+                  );
                 }
 
-                const first = emails[0]!;
-                const middleCount = emails.length - 3;
-                const tail = emails.slice(-2);
+                const first = regularEmails[0]!;
+                const middleCount = regularEmails.length - 3;
+                const tail = regularEmails.slice(-2);
 
                 return (
                   <>
@@ -354,19 +392,25 @@ export function ThreadView({
                         {middleCount} older {middleCount === 1 ? 'message' : 'messages'} — click to show
                       </span>
                     </button>
-                    {tail.map((email, idx) => renderCard(email, idx === tail.length - 1))}
+                    {tail.map((email, idx) =>
+                      renderCard(email, idx === tail.length - 1 && progressDrafts.length === 0),
+                    )}
                   </>
                 );
               })()}
             </div>
 
-            {/* Subtle Agent Status Banner when latest message was sent by me to an agent alias */}
-            {awaitingAlias && (
-              <div className="mx-4 sm:mx-5 mt-3 px-3.5 py-2 rounded-lg bg-amber-500/8 border border-amber-500/20 flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
-                <Clock className="w-3.5 h-3.5 shrink-0" />
-                <span>Waiting for {awaitingAlias.label || awaitingAlias.shorthand}…</span>
+            {/* Live Progress Draft Cards ($draft + qz-progress) updated in real time via JMAP SSE */}
+            {progressDrafts.map((draft, idx) => (
+              <div key={draft.id} ref={idx === progressDrafts.length - 1 ? latestRef : undefined}>
+                <ProgressDraftCard
+                  email={draft}
+                  config={config}
+                  loadingBody={loadingBodyIds.has(draft.id)}
+                  onDiscard={onDiscardDraft}
+                />
               </div>
-            )}
+            ))}
 
             {/* Bottom Gmail-style Reply / Reply All / Forward actions or Inline Composer */}
             {latest && (

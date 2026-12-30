@@ -12,6 +12,11 @@ import {
 } from 'lucide-react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { Mailbox } from '../../shared/jmap-types.js';
+import {
+  WORKFLOW_STATUSES,
+  WORKFLOW_STATUS_META,
+  type WorkflowStatus,
+} from '../../shared/workflow.js';
 import type { NavTarget } from '../state/useMailApp.js';
 import { getQuickAliases } from '../utils/contacts.js';
 
@@ -21,7 +26,9 @@ interface SidebarProps {
   nav: NavTarget | null;
   collapsed: boolean;
   mobileOpen: boolean;
+  draftsCount: number;
   unreadCountByContact: Record<string, number>;
+  workflowCountByStatus: Record<WorkflowStatus, number>;
   onCloseMobile: () => void;
   onNavigate: (target: NavTarget) => void;
   onCompose: (initialTo?: string) => void;
@@ -52,7 +59,9 @@ export function Sidebar({
   nav,
   collapsed,
   mobileOpen,
+  draftsCount,
   unreadCountByContact,
+  workflowCountByStatus,
   onCloseMobile,
   onNavigate,
   onCompose,
@@ -114,7 +123,7 @@ export function Sidebar({
         {mailboxes.map((mb) => {
           const Icon = getMailboxIcon(mb.role);
           const isActive = nav?.kind === 'mailbox' && nav.mailboxId === mb.id;
-          const badge = mb.role === 'drafts' ? mb.totalEmails : mb.unreadThreads || mb.unreadEmails;
+          const badge = mb.role === 'drafts' ? draftsCount : mb.unreadThreads || mb.unreadEmails;
 
           return (
             <button
@@ -158,6 +167,46 @@ export function Sidebar({
           <Star className="w-4 h-4 shrink-0" />
           {!isCompact && <span className="truncate flex-1 text-left">Starred</span>}
         </button>
+
+        <div className={`pt-5 ${isCompact ? 'border-t border-[var(--border)] mt-3' : ''}`}>
+          {!isCompact && (
+            <div className="px-3.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--fg-subtle)]">
+              Agent Status
+            </div>
+          )}
+          {WORKFLOW_STATUSES.map((status) => {
+            const meta = WORKFLOW_STATUS_META[status];
+            const isActive = nav?.kind === 'workflow' && nav.status === status;
+            const count = workflowCountByStatus[status] ?? 0;
+            return (
+              <button
+                key={status}
+                type="button"
+                onClick={() => handleNav({ kind: 'workflow', status })}
+                title={`${meta.label} (${meta.keyword})`}
+                className={`w-full flex items-center gap-3 rounded-r-full transition-colors cursor-pointer ${
+                  isCompact ? 'justify-center px-0 py-2.5 rounded-full relative' : 'px-3.5 py-1.5 text-sm'
+                } ${
+                  isActive
+                    ? 'bg-[var(--surface-active)] text-[var(--accent)] font-semibold'
+                    : 'text-[var(--fg)] hover:bg-[var(--surface-hover)]'
+                }`}
+              >
+                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${meta.dotClass}`} />
+                {!isCompact && (
+                  <>
+                    <span className="truncate flex-1 text-left">{meta.label}</span>
+                    {count > 0 && (
+                      <span className="text-xs font-semibold tabular-nums text-[var(--fg-muted)]">
+                        {count}
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </div>
 
         {quickAliases.length > 0 && (
           <div className={`pt-5 ${isCompact ? 'border-t border-[var(--border)] mt-3' : ''}`}>

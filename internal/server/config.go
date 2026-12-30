@@ -38,9 +38,11 @@ type ServerConfig struct {
 	JmapPassword        string
 	AllowedTailnetUsers []string
 	TailnetUserHeader   string
-	DefaultDomain       string
-	Aliases             []ContactAlias
-	ClientDistDir       string
+	DefaultDomain          string
+	Aliases                []ContactAlias
+	ClientDistDir          string
+	StatusSocketPath       string
+	StatusSocketAllowedUID int
 }
 
 type CLIFlags struct {
@@ -50,10 +52,12 @@ type CLIFlags struct {
 	StalwartURL         string
 	Username            string
 	PasswordFile        string
-	AllowedTailnetUsers string
-	DefaultDomain       string
-	Aliases             string
-	Help                bool
+	AllowedTailnetUsers    string
+	DefaultDomain          string
+	Aliases                string
+	StatusSocket           string
+	StatusSocketAllowedUID string
+	Help                   bool
 	Version             bool
 	// Track explicit presence so --base-path="" overrides BASE_PATH.
 	hasBasePath            bool
@@ -200,7 +204,8 @@ func ParseCLIArgs(args []string) (CLIFlags, error) {
 		key, val, hasEq := strings.Cut(body, "=")
 		switch key {
 		case "host", "port", "base-path", "stalwart-url", "jmap-url",
-			"username", "password-file", "default-domain", "aliases", "allowed-tailnet-users":
+			"username", "password-file", "default-domain", "aliases", "allowed-tailnet-users",
+			"status-socket", "status-socket-allowed-uid":
 		default:
 			return CLIFlags{}, fmt.Errorf("unknown flag: --%s", key)
 		}
@@ -232,6 +237,10 @@ func ParseCLIArgs(args []string) (CLIFlags, error) {
 		case "allowed-tailnet-users":
 			flags.AllowedTailnetUsers = val
 			flags.hasAllowedTailnetUsers = true
+		case "status-socket":
+			flags.StatusSocket = val
+		case "status-socket-allowed-uid":
+			flags.StatusSocketAllowedUID = val
 		}
 	}
 	return flags, nil
@@ -359,22 +368,34 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 	aliasesRaw := firstNonEmpty(cli.Aliases, os.Getenv("QUARTZ_MAIL_ALIASES"))
 	aliases := ParseAliases(aliasesRaw, jmapUsername, defaultDomain)
 
+	statusSocket := strings.TrimSpace(firstNonEmpty(cli.StatusSocket, os.Getenv("QUARTZ_MAIL_STATUS_SOCKET")))
+	statusAllowedUID := -1
+	if rawUID := strings.TrimSpace(firstNonEmpty(cli.StatusSocketAllowedUID, os.Getenv("QUARTZ_MAIL_STATUS_SOCKET_ALLOWED_UID"))); rawUID != "" {
+		uid, uidErr := strconv.Atoi(rawUID)
+		if uidErr != nil || uid < 0 {
+			return ServerConfig{}, false, fmt.Errorf("invalid --status-socket-allowed-uid %q", rawUID)
+		}
+		statusAllowedUID = uid
+	}
+
 	clientDistDir := firstNonEmpty(os.Getenv("CLIENT_DIST_DIR"), "dist/client")
 	if abs, absErr := filepath.Abs(clientDistDir); absErr == nil {
 		clientDistDir = abs
 	}
 
 	return ServerConfig{
-		Port:                port,
-		Host:                host,
-		BasePath:            basePath,
-		StalwartInternalURL: stalwartURL,
-		JmapUsername:        jmapUsername,
-		JmapPassword:        jmapPassword,
-		AllowedTailnetUsers: ParseAllowedTailnetUsers(allowedRaw),
-		TailnetUserHeader:   TailnetUserHeader,
-		DefaultDomain:       defaultDomain,
-		Aliases:             aliases,
-		ClientDistDir:       clientDistDir,
+		Port:                   port,
+		Host:                   host,
+		BasePath:               basePath,
+		StalwartInternalURL:    stalwartURL,
+		JmapUsername:           jmapUsername,
+		JmapPassword:           jmapPassword,
+		AllowedTailnetUsers:    ParseAllowedTailnetUsers(allowedRaw),
+		TailnetUserHeader:      TailnetUserHeader,
+		DefaultDomain:          defaultDomain,
+		Aliases:                aliases,
+		ClientDistDir:          clientDistDir,
+		StatusSocketPath:       statusSocket,
+		StatusSocketAllowedUID: statusAllowedUID,
 	}, false, nil
 }

@@ -139,8 +139,30 @@ export function ComposerForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Debounced auto-save draft to localStorage (the cross-device copy is
-  // written to the Drafts mailbox on close — see handleSaveAndClose).
+  // Debounced auto-save draft to localStorage + server Drafts mailbox so both
+  // standalone compositions and inline replies appear in Drafts across devices.
+  const lastServerSigRef = useRef<string>('');
+  const latestDraftStateRef = useRef({
+    toList,
+    ccList,
+    subject,
+    body,
+    attachments,
+    sending: false,
+    uploading: false,
+    discarded: false,
+  });
+  latestDraftStateRef.current = {
+    toList,
+    ccList,
+    subject,
+    body,
+    attachments,
+    sending,
+    uploading,
+    discarded: latestDraftStateRef.current.discarded,
+  };
+
   useEffect(() => {
     if (!draftKey) return;
     const timer = setTimeout(() => {
@@ -148,6 +170,71 @@ export function ComposerForm({
     }, 500);
     return () => clearTimeout(timer);
   }, [body, ccList, draftKey, subject, toList, serverDraftId]);
+
+  useEffect(() => {
+    if (!onSaveDraft) return;
+    if (sending || uploading || (!body.trim() && attachments.length === 0)) return;
+    const sig = JSON.stringify({ toList, ccList, subject, body, attIds: attachments.map((a) => a.blobId) });
+    if (sig === lastServerSigRef.current) return;
+    const timer = setTimeout(async () => {
+      if (savingDraftRef.current || latestDraftStateRef.current.sending || latestDraftStateRef.current.discarded) {
+        return;
+      }
+      savingDraftRef.current = true;
+      try {
+        const savedId = await onSaveDraft({
+          to: toList,
+          cc: ccList,
+          subject: subject.trim(),
+          markdownBody: body,
+          attachments,
+          replyToEmail,
+          replaceDraftId: serverDraftIdRef.current,
+        });
+        lastServerSigRef.current = sig;
+        if (savedId) {
+          serverDraftIdRef.current = savedId;
+          setServerDraftId(savedId);
+          if (draftKey) {
+            saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body, serverDraftId: savedId });
+          }
+        }
+      } catch {
+        // Retry on next edit or close
+      } finally {
+        savingDraftRef.current = false;
+      }
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [attachments, body, ccList, draftKey, onSaveDraft, replyToEmail, sending, subject, toList, uploading]);
+
+  // Flush any unsaved reply draft to the server Drafts mailbox if the user navigates away.
+  useEffect(() => {
+    return () => {
+      if (!onSaveDraft) return;
+      const st = latestDraftStateRef.current;
+      if (st.sending || st.uploading || st.discarded || savingDraftRef.current) return;
+      if (!st.body.trim() && st.attachments.length === 0) return;
+      const sig = JSON.stringify({
+        toList: st.toList,
+        ccList: st.ccList,
+        subject: st.subject,
+        body: st.body,
+        attIds: st.attachments.map((a) => a.blobId),
+      });
+      if (sig === lastServerSigRef.current) return;
+      void onSaveDraft({
+        to: st.toList,
+        cc: st.ccList,
+        subject: st.subject.trim(),
+        markdownBody: st.body,
+        attachments: st.attachments,
+        replyToEmail,
+        replaceDraftId: serverDraftIdRef.current,
+      }).catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Render sanitized Markdown preview on demand
   useEffect(() => {
@@ -221,6 +308,7 @@ export function ComposerForm({
         replaceDraftId: serverDraftIdRef.current ?? replaceDraftId,
       });
       if (draftKey) clearSavedDraft(draftKey);
+      latestDraftStateRef.current.discarded = true;
       onCancel();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send message');
@@ -235,6 +323,7 @@ export function ComposerForm({
       return;
     }
     if (draftKey) clearSavedDraft(draftKey);
+    latestDraftStateRef.current.discarded = true;
     const existingDraftId = serverDraftIdRef.current;
     if (existingDraftId && onDiscardDraft) {
       void onDiscardDraft(existingDraftId).catch(() => {});

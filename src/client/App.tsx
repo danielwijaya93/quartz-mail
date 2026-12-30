@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, BellOff, Keyboard, Menu, Search, X } from 'lucide-react';
 import type { EmailAddress, EmailBodyPart, EmailFull } from '../shared/jmap-types.js';
+import { WORKFLOW_STATUS_META } from '../shared/workflow.js';
 import { stripHtmlToText, type UploadedAttachment } from './jmap/compose.js';
 import { useMailApp } from './state/useMailApp.js';
 import { resolveDisplayContact } from './utils/contacts.js';
@@ -377,9 +378,11 @@ export function App() {
       ? activeMailbox?.name ?? 'Mail'
       : nav?.kind === 'starred'
         ? 'Starred'
-        : nav?.kind === 'contact'
-          ? nav.shorthand
-          : 'Mail';
+        : nav?.kind === 'workflow'
+          ? WORKFLOW_STATUS_META[nav.status].label
+          : nav?.kind === 'contact'
+            ? nav.shorthand
+            : 'Mail';
 
   const activeIdx = app.activeThreadId ? app.threads.findIndex((t) => t.threadId === app.activeThreadId) : -1;
   const hasArchiveMailbox = app.mailboxes.some((m) => m.role === 'archive');
@@ -513,7 +516,9 @@ export function App() {
           nav={app.nav}
           collapsed={sidebarCollapsed}
           mobileOpen={mobileSidebarOpen}
+          draftsCount={app.draftsCount}
           unreadCountByContact={app.unreadCountByContact}
+          workflowCountByStatus={app.workflowCountByStatus}
           onCloseMobile={() => setMobileSidebarOpen(false)}
           onNavigate={app.navigateTo}
           onCompose={(to) => {
@@ -561,6 +566,7 @@ export function App() {
               onToggleExpand={app.toggleExpandMessage}
               onExpandOrCollapseAll={app.expandOrCollapseAll}
               onToggleStarMessage={app.toggleStarMessage}
+              onClearWorkflowStatus={() => app.setThreadWorkflowStatus(app.activeThreadId!, null)}
               onLoadFullBody={app.loadFullMessageBody}
               onEditDraft={handleEditDraft}
               onSend={app.handleSendEmail}
