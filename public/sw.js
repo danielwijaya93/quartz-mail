@@ -8,14 +8,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-// Network pass-through fetch handler (required for Chrome PWA installability;
-// intentionally avoids caching dynamic JMAP API/SSE responses).
-self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-  const url = new URL(event.request.url);
-  if (url.pathname.includes('/api/')) return;
-  event.respondWith(fetch(event.request));
-});
+// Lightweight fetch listener (satisfies PWA installability while letting the
+// browser's native network stack handle requests directly with zero SW latency).
+self.addEventListener('fetch', () => {});
 
 self.addEventListener('push', (event) => {
   let data = {

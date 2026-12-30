@@ -79,6 +79,7 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 		apiMux.HandleFunc("GET "+basePath+"/api/push/vapid-key", webPush.HandleVAPIDKey)
 		apiMux.HandleFunc("POST "+basePath+"/api/push/subscribe", webPush.HandleSubscribe)
 		apiMux.HandleFunc("POST "+basePath+"/api/push/unsubscribe", webPush.HandleUnsubscribe)
+		apiMux.HandleFunc("POST "+basePath+"/api/push/test", webPush.HandleTestPush)
 	}
 
 	apiChain := TailnetIdentityMiddleware(&cfg, CSRFMiddleware("/api/jmap/api", apiMux))

@@ -235,6 +235,45 @@ func (m *WebPushManager) HandleUnsubscribe(w http.ResponseWriter, r *http.Reques
 	writeStatusJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (m *WebPushManager) HandleTestPush(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	subs := make([]PushSubscription, 0, len(m.subscriptions))
+	for _, s := range m.subscriptions {
+		subs = append(subs, s)
+	}
+	m.mu.Unlock()
+	if len(subs) == 0 {
+		writeStatusJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no push subscriptions registered"})
+		return
+	}
+	rawPayload, _ := json.Marshal(WebPushPayload{
+		Title: "Quartz Mail",
+		Body:  "Push notifications are active on this device.",
+		Tag:   "quartz-mail-test",
+	})
+	sent := 0
+	var lastErr string
+	for _, sub := range subs {
+		status, err := m.sendOne(r.Context(), sub, rawPayload)
+		if err != nil {
+			lastErr = err.Error()
+			if status == http.StatusNotFound || status == http.StatusGone {
+				m.mu.Lock()
+				delete(m.subscriptions, sub.Endpoint)
+				_ = m.saveLocked()
+				m.mu.Unlock()
+			}
+			continue
+		}
+		sent++
+	}
+	if sent == 0 {
+		writeStatusJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": lastErr})
+		return
+	}
+	writeStatusJSON(w, http.StatusOK, map[string]any{"ok": true, "sent": sent})
+}
+
 // BroadcastAsync sends payload to all registered browser push subscriptions in the background.
 func (m *WebPushManager) BroadcastAsync(payload WebPushPayload) {
 	if m == nil {
@@ -259,10 +298,13 @@ func (m *WebPushManager) BroadcastAsync(payload WebPushPayload) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		sent := 0
 		for _, sub := range subs {
 			status, err := m.sendOne(ctx, sub, rawPayload)
 			if err != nil {
 				log.Printf("webpush: send failed (%d): %v", status, err)
+			} else {
+				sent++
 			}
 			if status == http.StatusNotFound || status == http.StatusGone {
 				m.mu.Lock()
@@ -270,6 +312,9 @@ func (m *WebPushManager) BroadcastAsync(payload WebPushPayload) {
 				_ = m.saveLocked()
 				m.mu.Unlock()
 			}
+		}
+		if sent > 0 {
+			log.Printf("webpush: delivered %q to %d/%d subscriber(s)", payload.Title, sent, len(subs))
 		}
 	}()
 }

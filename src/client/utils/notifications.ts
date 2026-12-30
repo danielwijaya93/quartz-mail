@@ -65,6 +65,16 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+let lastPushSyncAt = 0;
+
 export function registerServiceWorker(): void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   window.addEventListener('load', () => {
@@ -72,38 +82,62 @@ export function registerServiceWorker(): void {
       .register('./sw.js')
       .then((reg) => {
         if (getNotificationState() === 'enabled') {
-          void ensurePushSubscription(reg);
+          void ensurePushSubscription(reg, false);
         }
       })
       .catch(() => {});
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && getNotificationState() === 'enabled') {
+      if (Date.now() - lastPushSyncAt > 5 * 60_000) {
+        void ensurePushSubscription(undefined, false);
+      }
+    }
+  });
 }
 
-async function ensurePushSubscription(reg?: ServiceWorkerRegistration): Promise<void> {
+async function ensurePushSubscription(
+  reg?: ServiceWorkerRegistration,
+  sendTest = false,
+): Promise<boolean> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-    return;
+    return false;
   }
   try {
     const registration = reg ?? (await navigator.serviceWorker.ready);
     const keyRes = await fetch('./api/push/vapid-key', { headers: { Accept: 'application/json' } });
-    if (!keyRes.ok) return;
+    if (!keyRes.ok) return false;
     const { publicKey } = (await keyRes.json()) as { publicKey?: string };
-    if (!publicKey) return;
+    if (!publicKey) return false;
 
+    const expectedKey = urlBase64ToUint8Array(publicKey);
     let sub = await registration.pushManager.getSubscription();
+    if (sub?.options?.applicationServerKey) {
+      const existingKey = new Uint8Array(sub.options.applicationServerKey);
+      if (!uint8ArraysEqual(existingKey, expectedKey)) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
     if (!sub) {
       sub = await registration.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
+        applicationServerKey: expectedKey,
       });
     }
-    await fetch('./api/push/subscribe', {
+    const saveRes = await fetch('./api/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sub.toJSON()),
     });
+    if (!saveRes.ok) return false;
+    lastPushSyncAt = Date.now();
+    if (sendTest) {
+      await fetch('./api/push/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+    }
+    return true;
   } catch {
-    // Non-fatal: browser notifications still work when tab is open
+    return false;
   }
 }
 
@@ -149,7 +183,7 @@ export async function toggleNotifications(): Promise<NotificationState> {
     } catch {
       // ignore
     }
-    await ensurePushSubscription();
+    await ensurePushSubscription(undefined, true);
     return 'enabled';
   }
   return perm === 'denied' ? 'denied' : 'disabled';
