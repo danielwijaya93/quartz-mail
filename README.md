@@ -6,9 +6,11 @@ A fast, modern, Gmail-style webmail client for **Stalwart (RFC 8620 / RFC 8621 J
 - **Gmail-style single-row thread list** with participant shorthand (`quartz`, `me`, custom aliases), message count, Subject + 1-line body snippet, attachment indicator, and hover quick actions.
 - **In-place Gmail-style conversation view** (no tabs or popup windows): collapsed older message cards with 1-line snippets, expanded latest/unread messages, lazy body loading, conservative `•••` quote collapsing, and inline Reply / Reply All / Forward.
 - **Sandboxed HTML rendering:** DOMPurify + no-script sandboxed `<iframe>` (`ResizeObserver` auto-sizing), `cid:` inline image resolution, remote-image blocking with opt-in toggle, and attachment preview `<dialog>`.
-- **Markdown-first composer:** Sends proper `multipart/alternative` (`text/plain` + `text/html`) via RFC 8621 `drafts` → `EmailSubmission/set`, with shorthand recipient expansion and drag/drop/paste attachments.
-- **Real-time SSE updates** via Stalwart's `eventSourceUrl` with automatic reconnect, `WriteTimeout: 0`, and `visibilitychange` resync.
-- **Light & dark mode** (follows OS preference with manual override toggle), desktop notifications, unread tab badge, and Gmail keyboard shortcuts (`?` for cheat sheet).
+- **Markdown-first composer:** Sends proper `multipart/alternative` (`text/plain` + `text/html`) via RFC 8621 `drafts` → `EmailSubmission/set`, with shorthand recipient expansion, drag/drop/paste attachments, and cross-device server draft auto-save (for both new threads and inline replies).
+- **Agent-native JMAP workflow statuses & live progress cards:** Tracks `qz-running`, `qz-needs-approval`, `qz-done`, and `qz-error` in the **Agent Status** sidebar and thread header (auto-clearing `Done`/`Error` on Archive or one-click `×` dismiss), renders live streaming `$draft · qz-progress` step checklists and inline `quartz sudo` biometric approval cards without polluting your Drafts folder, and exposes a peer-UID-checked local status socket (`--status-socket`) so local agents never touch mailbox credentials.
+- **Installable PWA & native Web Push (VAPID):** Ships `manifest.webmanifest`, PNG app icons, a Service Worker (`sw.js`), and zero-dependency Go 1.24 RFC 8291 (`aes128gcm`) Web Push so Android/desktop devices receive native background notifications for agent completion and biometric approval prompts.
+- **Real-time SSE updates** via Stalwart's `eventSourceUrl` with automatic reconnect, `WriteTimeout: 0`, live sidebar count sync, and `visibilitychange` resync.
+- **Light & dark mode** (follows OS preference with manual override toggle), unread tab badge, and Gmail keyboard shortcuts (`?` for cheat sheet).
 
 ## Install / Upgrade
 
@@ -53,6 +55,9 @@ Every setting can be passed as a CLI flag or environment variable (CLI flags tak
 | `--allowed-tailnet-users <list>` | `QUARTZ_MAIL_ALLOWED_TAILNET_USERS` | *(empty)* | Comma-separated Tailscale logins (`Tailscale-User-Login`) allowed to access the BFF. Empty = tailnet-auto (any tailnet device can act as `--username`). |
 | `--default-domain <dom>` | `QUARTZ_MAIL_DEFAULT_DOMAIN` | domain of `--username` | Default domain appended to shorthand recipients without `@`. |
 | `--aliases <spec>` | `QUARTZ_MAIL_ALIASES` | `quartz@<domain>`, `me` | JSON array of `{shorthand, email, label?, color?}` or comma-separated `short:email` pairs. |
+| `--status-socket <path>` | `QUARTZ_MAIL_STATUS_SOCKET` | *(disabled)* | Optional local Unix socket (e.g. `/run/quartz-mail/status.sock`) for trusted local agents to update `qz-*` workflow keywords and `$draft · qz-progress` cards. |
+| `--status-socket-allowed-uid <uid>` | `QUARTZ_MAIL_STATUS_SOCKET_ALLOWED_UID` | `-1` (any) | Peer UID enforced via `SO_PEERCRED` on `--status-socket` (root always permitted). |
+| — | `QUARTZ_MAIL_STATE_DIR` | `/var/lib/quartz-mail` or `~/.local/share/quartz-mail` | Directory for persisting VAPID keys and Web Push subscriptions (`webpush.json`). |
 | `-v`, `--version` | — | — | Print version and exit. |
 | `-h`, `--help` | — | — | Print help text and exit. |
 

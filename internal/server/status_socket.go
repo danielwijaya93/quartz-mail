@@ -72,6 +72,15 @@ type statusJmapSession struct {
 	FetchedAt time.Time
 }
 
+type cachedThreadMeta struct {
+	TargetEmailID string
+	ThreadID      string
+	Subject       string
+	RFCMessageID  string
+	References    []string
+	CachedAt      time.Time
+}
+
 // StatusSocketServer exposes a strictly-scoped local Unix socket allowing trusted
 // local agents (e.g. quartz-go) to set qz-* keywords and manage $draft+qz-progress
 // drafts on matching threads without ever granting access to mailbox credentials
@@ -82,8 +91,10 @@ type StatusSocketServer struct {
 	authHeader string
 	webPush    *WebPushManager
 
-	mu      sync.Mutex
-	session *statusJmapSession
+	opMu        sync.Mutex
+	mu          sync.Mutex
+	session     *statusJmapSession
+	threadCache map[string]cachedThreadMeta
 }
 
 func NewStatusSocketServer(cfg ServerConfig) *StatusSocketServer {
@@ -100,8 +111,9 @@ func NewStatusSocketServerWithPush(cfg ServerConfig, webPush *WebPushManager) *S
 				return http.ErrUseLastResponse
 			},
 		},
-		authHeader: "Basic " + token,
-		webPush:    webPush,
+		authHeader:  "Basic " + token,
+		webPush:     webPush,
+		threadCache: make(map[string]cachedThreadMeta),
 	}
 }
 
@@ -437,8 +449,19 @@ func checkEmailSetErrors(resps [][]any) error {
 				return fmt.Errorf("jmap Email/set notUpdated: %s", string(b))
 			}
 			if len(res.NotDestroyed) > 0 {
-				b, _ := json.Marshal(res.NotDestroyed)
-				return fmt.Errorf("jmap Email/set notDestroyed: %s", string(b))
+				realErrs := make(map[string]any)
+				for id, rawErr := range res.NotDestroyed {
+					if m, ok := rawErr.(map[string]any); ok {
+						if typ, _ := m["type"].(string); typ == "notFound" {
+							continue
+						}
+					}
+					realErrs[id] = rawErr
+				}
+				if len(realErrs) > 0 {
+					b, _ := json.Marshal(realErrs)
+					return fmt.Errorf("jmap Email/set notDestroyed: %s", string(b))
+				}
 			}
 		}
 	}
@@ -461,6 +484,68 @@ func stripAngleBrackets(id string) string {
 
 func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *statusJmapSession, rfcMsgID string) (*threadLookup, error) {
 	cleanID := stripAngleBrackets(rfcMsgID)
+
+	// Fast path: reuse cached thread metadata (avoids Email/query on every progress step)
+	// while still fetching fresh thread member IDs + progress drafts in 1 JMAP call.
+	s.mu.Lock()
+	cached, hasCached := s.threadCache[cleanID]
+	s.mu.Unlock()
+	if hasCached && time.Since(cached.CachedAt) < 10*time.Minute && cached.ThreadID != "" {
+		resps, err := s.jmapCall(ctx, sess.APIURL, [][]any{
+			{
+				"Thread/get",
+				map[string]any{
+					"accountId": sess.AccountID,
+					"ids":       []string{cached.ThreadID},
+				},
+				"t",
+			},
+			{
+				"Email/get",
+				map[string]any{
+					"accountId":  sess.AccountID,
+					"#ids":       map[string]any{"resultOf": "t", "name": "Thread/get", "path": "/list/*/emailIds"},
+					"properties": []string{"id", "keywords"},
+				},
+				"m",
+			},
+		})
+		if err == nil {
+			out := &threadLookup{
+				TargetEmailID: cached.TargetEmailID,
+				ThreadID:      cached.ThreadID,
+				Subject:       cached.Subject,
+				RFCMessageID:  cached.RFCMessageID,
+				References:    cached.References,
+			}
+			for _, r := range resps {
+				if len(r) < 3 {
+					continue
+				}
+				if tag, _ := r[2].(string); tag == "m" {
+					raw, _ := json.Marshal(r[1])
+					var m struct {
+						List []struct {
+							ID       string          `json:"id"`
+							Keywords map[string]bool `json:"keywords"`
+						} `json:"list"`
+					}
+					if json.Unmarshal(raw, &m) == nil {
+						for _, item := range m.List {
+							out.AllEmailIDs = append(out.AllEmailIDs, item.ID)
+							if item.Keywords["$draft"] && item.Keywords["qz-progress"] {
+								out.ProgressDraftIDs = append(out.ProgressDraftIDs, item.ID)
+							}
+						}
+					}
+				}
+			}
+			if len(out.AllEmailIDs) > 0 {
+				return out, nil
+			}
+		}
+	}
+
 	candidates := []string{"<" + cleanID + ">", cleanID}
 	var foundID string
 	for _, cand := range candidates {
@@ -628,10 +713,27 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 	if len(out.AllEmailIDs) == 0 {
 		out.AllEmailIDs = []string{foundID}
 	}
+	if out.ThreadID != "" {
+		s.mu.Lock()
+		if len(s.threadCache) > 256 {
+			s.threadCache = make(map[string]cachedThreadMeta)
+		}
+		s.threadCache[cleanID] = cachedThreadMeta{
+			TargetEmailID: out.TargetEmailID,
+			ThreadID:      out.ThreadID,
+			Subject:       out.Subject,
+			RFCMessageID:  out.RFCMessageID,
+			References:    out.References,
+			CachedAt:      time.Now(),
+		}
+		s.mu.Unlock()
+	}
 	return out, nil
 }
 
 func (s *StatusSocketServer) setThreadStatus(ctx context.Context, rfcMsgID, status string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
@@ -737,6 +839,8 @@ func formatProgressDraftBody(req ProgressDraftRequest) string {
 }
 
 func (s *StatusSocketServer) upsertProgressDraft(ctx context.Context, req ProgressDraftRequest) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
@@ -869,6 +973,8 @@ func (s *StatusSocketServer) upsertProgressDraft(ctx context.Context, req Progre
 }
 
 func (s *StatusSocketServer) deleteProgressDrafts(ctx context.Context, rfcMsgID string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
