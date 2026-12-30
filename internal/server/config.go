@@ -43,20 +43,22 @@ type ServerConfig struct {
 	ClientDistDir          string
 	StatusSocketPath       string
 	StatusSocketAllowedUID int
+	StatusToken            string
 }
 
 type CLIFlags struct {
-	Host                string
-	Port                string
-	BasePath            string
-	StalwartURL         string
-	Username            string
-	PasswordFile        string
+	Host                   string
+	Port                   string
+	BasePath               string
+	StalwartURL            string
+	Username               string
+	PasswordFile           string
 	AllowedTailnetUsers    string
 	DefaultDomain          string
 	Aliases                string
 	StatusSocket           string
 	StatusSocketAllowedUID string
+	StatusTokenFile        string
 	Help                   bool
 	Version             bool
 	// Track explicit presence so --base-path="" overrides BASE_PATH.
@@ -205,7 +207,7 @@ func ParseCLIArgs(args []string) (CLIFlags, error) {
 		switch key {
 		case "host", "port", "base-path", "stalwart-url", "jmap-url",
 			"username", "password-file", "default-domain", "aliases", "allowed-tailnet-users",
-			"status-socket", "status-socket-allowed-uid":
+			"status-socket", "status-socket-allowed-uid", "status-token-file":
 		default:
 			return CLIFlags{}, fmt.Errorf("unknown flag: --%s", key)
 		}
@@ -241,6 +243,8 @@ func ParseCLIArgs(args []string) (CLIFlags, error) {
 			flags.StatusSocket = val
 		case "status-socket-allowed-uid":
 			flags.StatusSocketAllowedUID = val
+		case "status-token-file":
+			flags.StatusTokenFile = val
 		}
 	}
 	return flags, nil
@@ -378,6 +382,26 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 		statusAllowedUID = uid
 	}
 
+	statusTokenFile := strings.TrimSpace(firstNonEmpty(cli.StatusTokenFile, os.Getenv("QUARTZ_MAIL_STATUS_TOKEN_FILE")))
+	statusToken := ""
+	if statusTokenFile != "" {
+		info, statErr := os.Stat(statusTokenFile)
+		if statErr != nil {
+			return ServerConfig{}, false, fmt.Errorf("failed to stat status token file %s: %w", statusTokenFile, statErr)
+		}
+		if perm := info.Mode().Perm(); (perm & 0o077) != 0 {
+			return ServerConfig{}, false, fmt.Errorf(
+				"Status token file %s has loose permissions (%03o); run: chmod 600 %s",
+				statusTokenFile, perm, statusTokenFile,
+			)
+		}
+		raw, readErr := os.ReadFile(statusTokenFile)
+		if readErr != nil {
+			return ServerConfig{}, false, fmt.Errorf("failed to read status token file %s: %w", statusTokenFile, readErr)
+		}
+		statusToken = strings.TrimSpace(string(raw))
+	}
+
 	clientDistDir := firstNonEmpty(os.Getenv("CLIENT_DIST_DIR"), "dist/client")
 	if abs, absErr := filepath.Abs(clientDistDir); absErr == nil {
 		clientDistDir = abs
@@ -397,5 +421,6 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 		ClientDistDir:          clientDistDir,
 		StatusSocketPath:       statusSocket,
 		StatusSocketAllowedUID: statusAllowedUID,
+		StatusToken:            statusToken,
 	}, false, nil
 }

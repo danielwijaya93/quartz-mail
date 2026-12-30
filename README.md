@@ -57,6 +57,7 @@ Every setting can be passed as a CLI flag or environment variable (CLI flags tak
 | `--aliases <spec>` | `QUARTZ_MAIL_ALIASES` | `quartz@<domain>`, `me` | JSON array of `{shorthand, email, label?, color?}` or comma-separated `short:email` pairs. |
 | `--status-socket <path>` | `QUARTZ_MAIL_STATUS_SOCKET` | *(disabled)* | Optional local Unix socket (e.g. `/run/quartz-mail/status.sock`) for trusted local agents to update `qz-*` workflow keywords and `$draft · qz-progress` cards. |
 | `--status-socket-allowed-uid <uid>` | `QUARTZ_MAIL_STATUS_SOCKET_ALLOWED_UID` | `-1` (any) | Peer UID enforced via `SO_PEERCRED` on `--status-socket` (root always permitted). |
+| `--status-token-file <path>` | `QUARTZ_MAIL_STATUS_TOKEN_FILE` | *(disabled)* | Optional `0600` bearer token file enabling remote agent status/progress updates at `<base-path>/api/agent/{health,status,progress}`. |
 | — | `QUARTZ_MAIL_STATE_DIR` | `/var/lib/quartz-mail` or `~/.local/share/quartz-mail` | Directory for persisting VAPID keys and Web Push subscriptions (`webpush.json`). |
 | `-v`, `--version` | — | — | Print version and exit. |
 | `-h`, `--help` | — | — | Print help text and exit. |

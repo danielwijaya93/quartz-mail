@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -134,6 +135,35 @@ func (s *StatusSocketServer) Handler() http.Handler {
 	return mux
 }
 
+// RemoteHTTPHandler returns an http.Handler mounted under prefix (e.g. "/mail/api/agent")
+// protected by constant-time Bearer token authentication for remote trusted agents.
+func (s *StatusSocketServer) RemoteHTTPHandler(prefix, token string) http.Handler {
+	cleanPrefix := strings.TrimRight(prefix, "/")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+cleanPrefix+"/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeStatusJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST "+cleanPrefix+"/status", s.handleSetStatus)
+	mux.HandleFunc("POST "+cleanPrefix+"/progress", s.handleUpsertProgress)
+	mux.HandleFunc("DELETE "+cleanPrefix+"/progress", s.handleDeleteProgress)
+
+	expected := []byte(strings.TrimSpace(token))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const bearer = "Bearer "
+		if len(expected) == 0 || !strings.HasPrefix(auth, bearer) {
+			writeStatusJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		provided := []byte(strings.TrimSpace(auth[len(bearer):]))
+		if subtle.ConstantTimeCompare(provided, expected) != 1 {
+			writeStatusJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
 type peerCheckedListener struct {
 	net.Listener
 	allowedUID int
@@ -155,9 +185,17 @@ func (l *peerCheckedListener) Accept() (net.Conn, error) {
 
 // StartStatusSocket binds the Unix domain socket and serves until ctx is canceled.
 func StartStatusSocket(ctx context.Context, cfg ServerConfig, webPush *WebPushManager) error {
+	return StartStatusSocketWithServer(ctx, cfg, NewStatusSocketServerWithPush(cfg, webPush))
+}
+
+// StartStatusSocketWithServer binds the Unix domain socket using an existing StatusSocketServer.
+func StartStatusSocketWithServer(ctx context.Context, cfg ServerConfig, statusSrv *StatusSocketServer) error {
 	sockPath := strings.TrimSpace(cfg.StatusSocketPath)
 	if sockPath == "" {
 		return nil
+	}
+	if statusSrv == nil {
+		statusSrv = NewStatusSocketServer(cfg)
 	}
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
 		return fmt.Errorf("create status socket dir: %w", err)
@@ -179,7 +217,7 @@ func StartStatusSocket(ctx context.Context, cfg ServerConfig, webPush *WebPushMa
 		allowedUID: cfg.StatusSocketAllowedUID,
 	}
 	srv := &http.Server{
-		Handler:           NewStatusSocketServerWithPush(cfg, webPush).Handler(),
+		Handler:           statusSrv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       60 * time.Second,

@@ -20,15 +20,21 @@ const defaultCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style
 	"object-src 'none'; base-uri 'self'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
 
 type Server struct {
-	cfg     ServerConfig
-	handler http.Handler
-	proxy   *jmapProxy
-	webPush *WebPushManager
+	cfg       ServerConfig
+	handler   http.Handler
+	proxy     *jmapProxy
+	webPush   *WebPushManager
+	statusSrv *StatusSocketServer
 }
 
 // WebPush returns the server's WebPushManager (nil if initialization failed).
 func (s *Server) WebPush() *WebPushManager {
 	return s.webPush
+}
+
+// StatusServer returns the shared StatusSocketServer instance.
+func (s *Server) StatusServer() *StatusSocketServer {
+	return s.statusSrv
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -60,6 +66,7 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 
 	proxy := newJmapProxy(cfg)
 	webPush, _ := NewWebPushManager(cfg.JmapUsername, "")
+	statusSrv := NewStatusSocketServerWithPush(cfg, webPush)
 	basePath := cfg.BasePath
 
 	apiMux := http.NewServeMux()
@@ -137,6 +144,11 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 		}
 	})
 
+	if cfg.StatusToken != "" {
+		agentPrefix := basePath + "/api/agent"
+		rootMux.Handle(agentPrefix+"/", statusSrv.RemoteHTTPHandler(agentPrefix, cfg.StatusToken))
+	}
+
 	rootMux.Handle(basePath+"/api/", apiChain)
 
 	staticHandler := newStaticHandler(basePath, cfg.ClientDistDir, embedded)
@@ -147,10 +159,11 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 	}
 
 	return &Server{
-		cfg:     cfg,
-		handler: securityHeadersMiddleware(rootMux),
-		proxy:   proxy,
-		webPush: webPush,
+		cfg:       cfg,
+		handler:   securityHeadersMiddleware(rootMux),
+		proxy:     proxy,
+		webPush:   webPush,
+		statusSrv: statusSrv,
 	}
 }
 

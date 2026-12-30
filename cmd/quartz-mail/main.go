@@ -47,7 +47,7 @@ func main() {
 
 	if cfg.StatusSocketPath != "" {
 		go func() {
-			if err := server.StartStatusSocket(ctx, cfg, app.WebPush()); err != nil {
+			if err := server.StartStatusSocketWithServer(ctx, cfg, app.StatusServer()); err != nil {
 				fmt.Fprintf(os.Stderr, "status socket error: %v\n", err)
 			}
 		}()
