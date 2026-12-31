@@ -30,20 +30,21 @@ type ClientConfig struct {
 }
 
 type ServerConfig struct {
-	Port                int
-	Host                string
-	BasePath            string
-	StalwartInternalURL string
-	JmapUsername        string
-	JmapPassword        string
-	AllowedTailnetUsers []string
-	TailnetUserHeader   string
+	Port                   int
+	Host                   string
+	BasePath               string
+	StalwartInternalURL    string
+	JmapUsername           string
+	JmapPassword           string
+	AllowedTailnetUsers    []string
+	TailnetUserHeader      string
 	DefaultDomain          string
 	Aliases                []ContactAlias
 	ClientDistDir          string
 	StatusSocketPath       string
 	StatusSocketAllowedUID int
 	StatusToken            string
+	StateDir               string
 }
 
 type CLIFlags struct {
@@ -60,7 +61,7 @@ type CLIFlags struct {
 	StatusSocketAllowedUID string
 	StatusTokenFile        string
 	Help                   bool
-	Version             bool
+	Version                bool
 	// Track explicit presence so --base-path="" overrides BASE_PATH.
 	hasBasePath            bool
 	hasAllowedTailnetUsers bool
@@ -422,5 +423,6 @@ func LoadConfig(args []string) (cfg ServerConfig, exitOK bool, err error) {
 		StatusSocketPath:       statusSocket,
 		StatusSocketAllowedUID: statusAllowedUID,
 		StatusToken:            statusToken,
+		StateDir:               strings.TrimSpace(os.Getenv("QUARTZ_MAIL_STATE_DIR")),
 	}, false, nil
 }

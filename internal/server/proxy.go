@@ -67,9 +67,10 @@ type jmapProxy struct {
 	client     *http.Client
 	sseClient  *http.Client
 
-	mu       sync.Mutex
-	cache    *upstreamSessionCache
-	inFlight *sessionCall
+	mu             sync.Mutex
+	cache          *upstreamSessionCache
+	inFlight       *sessionCall
+	onCoalesceWait func()
 }
 
 func newJmapProxy(cfg ServerConfig) *jmapProxy {
@@ -315,7 +316,11 @@ func (p *jmapProxy) getUpstreamSession(ctx context.Context, forceRefresh bool) (
 	}
 	if !forceRefresh && p.inFlight != nil {
 		call := p.inFlight
+		hook := p.onCoalesceWait
 		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		select {
 		case <-call.done:
 			return call.session, call.err

@@ -497,6 +497,7 @@ export function ComposerForm({
             className={`w-full overflow-y-auto text-sm leading-relaxed text-[var(--fg)] [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:bg-[var(--surface-hover)] [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-xs [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border)] [&_blockquote]:pl-3 [&_blockquote]:opacity-85 [&_a]:text-[var(--accent)] [&_a]:underline ${
               fillHeight ? 'flex-1 min-h-[160px]' : 'min-h-[120px] max-h-[360px]'
             }`}
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: previewHtml is sanitized via DOMPurify above
             dangerouslySetInnerHTML={{ __html: previewHtml }}
           />
         ) : (

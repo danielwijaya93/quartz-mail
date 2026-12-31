@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-func testConfig(overrides ...func(*ServerConfig)) ServerConfig {
+func testConfig(t *testing.T, overrides ...func(*ServerConfig)) ServerConfig {
+	t.Helper()
+	stateDir := t.TempDir()
+	t.Setenv("QUARTZ_MAIL_STATE_DIR", stateDir)
 	cfg := ServerConfig{
 		Port:                8505,
 		Host:                "127.0.0.1",
@@ -31,6 +34,7 @@ func testConfig(overrides ...func(*ServerConfig)) ServerConfig {
 		DefaultDomain:       "example.com",
 		Aliases:             []ContactAlias{},
 		ClientDistDir:       "/nonexistent-client-dist",
+		StateDir:            stateDir,
 	}
 	for _, fn := range overrides {
 		fn(&cfg)
@@ -136,8 +140,40 @@ func TestLoadConfigPasswordFilePermissions(t *testing.T) {
 	}
 }
 
+func TestLoadConfigStatusTokenFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "jmap.password")
+	if err := os.WriteFile(pwFile, []byte("test-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(dir, "status.token")
+	if err := os.WriteFile(tokFile, []byte("agent-secret-token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QUARTZ_MAIL_PASSWORD", "")
+	t.Setenv("QUARTZ_MAIL_PASSWORD_FILE", pwFile)
+	t.Setenv("QUARTZ_MAIL_USERNAME", "user@example.com")
+	t.Setenv("QUARTZ_MAIL_STATUS_TOKEN_FILE", "")
+
+	_, _, err := LoadConfig([]string{"--status-token-file=" + tokFile})
+	if err == nil || !strings.Contains(err.Error(), "loose permissions") {
+		t.Fatalf("expected loose permissions error for --status-token-file, got %v", err)
+	}
+
+	if err := os.Chmod(tokFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, exitOK, err := LoadConfig([]string{"--status-token-file=" + tokFile})
+	if err != nil || exitOK {
+		t.Fatalf("unexpected error=%v exitOK=%v", err, exitOK)
+	}
+	if cfg.StatusToken != "agent-secret-token" {
+		t.Fatalf("expected StatusToken %q, got %q", "agent-secret-token", cfg.StatusToken)
+	}
+}
+
 func TestTailnetIdentityAndSecurityHeaders(t *testing.T) {
-	srv := New(testConfig())
+	srv := New(testConfig(t))
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8505/mail/api/bootstrap", nil)
 	rec := httptest.NewRecorder()
@@ -182,7 +218,7 @@ func TestTailnetIdentityAndSecurityHeaders(t *testing.T) {
 }
 
 func TestCSRFMiddleware(t *testing.T) {
-	srv := New(testConfig(func(c *ServerConfig) { c.AllowedTailnetUsers = nil }))
+	srv := New(testConfig(t, func(c *ServerConfig) { c.AllowedTailnetUsers = nil }))
 
 	evil := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", strings.NewReader("{}"))
 	evil.Host = "laptop.tail999.ts.net"
@@ -277,24 +313,135 @@ func TestContentDisposition(t *testing.T) {
 }
 
 func TestStaticServingEmbeddedAndDisk(t *testing.T) {
+	// 1. Embedded fstest.MapFS serving + path-traversal rejection
 	memFS := fstest.MapFS{
-		"index.html":        {Data: []byte("<html>embedded</html>")},
+		"index.html":        {Data: []byte("<html><head></head><body>embedded</body></html>")},
 		"assets/app-123.js": {Data: []byte("console.log('ok')")},
 	}
-	srv := NewWithAssets(testConfig(), memFS)
+	srv := NewWithAssets(testConfig(t), memFS)
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/assets/app-123.js", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
-		t.Fatalf("unexpected asset response: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
+		t.Fatalf("unexpected embedded asset response: code=%d cc=%q", rec.Code, rec.Header().Get("Cache-Control"))
 	}
 
 	spaReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/inbox/123", nil)
 	spaRec := httptest.NewRecorder()
 	srv.ServeHTTP(spaRec, spaReq)
 	if spaRec.Code != 200 || spaRec.Header().Get("Cache-Control") != "no-cache" || !strings.Contains(spaRec.Body.String(), "embedded") {
-		t.Fatalf("unexpected SPA fallback: code=%d cc=%q body=%q", spaRec.Code, spaRec.Header().Get("Cache-Control"), spaRec.Body.String())
+		t.Fatalf("unexpected embedded SPA fallback: code=%d cc=%q body=%q", spaRec.Code, spaRec.Header().Get("Cache-Control"), spaRec.Body.String())
+	}
+
+	// Direct static handler check with uncleaned traversal path on embedded FS
+	embStatic := newStaticHandler("/mail", "/nonexistent", memFS)
+	travEmbReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/assets/../../etc/passwd", nil)
+	travEmbRec := httptest.NewRecorder()
+	embStatic.ServeHTTP(travEmbRec, travEmbReq)
+	if travEmbRec.Code != 200 || !strings.Contains(travEmbRec.Body.String(), "embedded") {
+		t.Fatalf("expected embedded traversal to fall back safely to index.html, got code=%d body=%q", travEmbRec.Code, travEmbRec.Body.String())
+	}
+
+	// 2. Disk cfg.ClientDistDir serving + ../ path-traversal rejection
+	parentDir := t.TempDir()
+	secretFile := filepath.Join(parentDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("TOP_SECRET_OUTSIDE_DIST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diskDir := filepath.Join(parentDir, "dist")
+	if err := os.MkdirAll(filepath.Join(diskDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(diskDir, "index.html"), []byte("<html><head></head><body>from-disk</body></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(diskDir, "assets", "disk-456.js"), []byte("console.log('disk-ok')"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass empty MapFS so NewWithAssets does not auto-load package-embedded clientdist
+	diskSrv := NewWithAssets(testConfig(t, func(c *ServerConfig) {
+		c.ClientDistDir = diskDir
+	}), fstest.MapFS{})
+
+	diskAssetReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/assets/disk-456.js", nil)
+	diskAssetRec := httptest.NewRecorder()
+	diskSrv.ServeHTTP(diskAssetRec, diskAssetReq)
+	if diskAssetRec.Code != 200 || !strings.Contains(diskAssetRec.Header().Get("Cache-Control"), "immutable") || !strings.Contains(diskAssetRec.Body.String(), "disk-ok") {
+		t.Fatalf("unexpected disk asset response: code=%d cc=%q body=%q", diskAssetRec.Code, diskAssetRec.Header().Get("Cache-Control"), diskAssetRec.Body.String())
+	}
+
+	diskSPAReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/inbox/456", nil)
+	diskSPARec := httptest.NewRecorder()
+	diskSrv.ServeHTTP(diskSPARec, diskSPAReq)
+	if diskSPARec.Code != 200 || diskSPARec.Header().Get("Cache-Control") != "no-cache" || !strings.Contains(diskSPARec.Body.String(), "from-disk") {
+		t.Fatalf("unexpected disk SPA fallback: code=%d cc=%q body=%q", diskSPARec.Code, diskSPARec.Header().Get("Cache-Control"), diskSPARec.Body.String())
+	}
+
+	// Path traversal attempt via ServeHTTP AND directly via newStaticHandler must never leak secret.txt
+	diskStatic := newStaticHandler("/mail", diskDir, nil)
+	for _, rawPath := range []string{"/mail/../secret.txt", "/mail/assets/../../secret.txt"} {
+		tReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+rawPath, nil)
+		tRec := httptest.NewRecorder()
+		diskStatic.ServeHTTP(tRec, tReq)
+		if strings.Contains(tRec.Body.String(), "TOP_SECRET_OUTSIDE_DIST") {
+			t.Fatalf("path traversal leaked outside file for %q!", rawPath)
+		}
+		if tRec.Code != 200 || !strings.Contains(tRec.Body.String(), "from-disk") {
+			t.Fatalf("expected safe SPA fallback for %q, got code=%d body=%q", rawPath, tRec.Code, tRec.Body.String())
+		}
+	}
+}
+
+func TestProxyHTTPValidationAndAPISizeLimit(t *testing.T) {
+	srv := New(testConfig(t, func(c *ServerConfig) {
+		c.AllowedTailnetUsers = nil
+	}))
+
+	// 1. Invalid accountId on upload -> 400
+	badUp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mail/api/jmap/upload/bad%20id!", strings.NewReader("hi"))
+	badUpRec := httptest.NewRecorder()
+	srv.ServeHTTP(badUpRec, badUp)
+	if badUpRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid upload accountId, got %d: %s", badUpRec.Code, badUpRec.Body.String())
+	}
+
+	// 2. Invalid accountId on download -> 400
+	badDLAcc := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/api/jmap/download/bad$acc/blob1/file.txt", nil)
+	badDLAccRec := httptest.NewRecorder()
+	srv.ServeHTTP(badDLAccRec, badDLAcc)
+	if badDLAccRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid download accountId, got %d: %s", badDLAccRec.Code, badDLAccRec.Body.String())
+	}
+
+	// 3. Invalid blobId on download -> 400
+	badDLBlob := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/mail/api/jmap/download/acc1/a..b/file.txt", nil)
+	badDLBlobRec := httptest.NewRecorder()
+	srv.ServeHTTP(badDLBlobRec, badDLBlob)
+	if badDLBlobRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid download blobId, got %d: %s", badDLBlobRec.Code, badDLBlobRec.Body.String())
+	}
+
+	// 4. MaxAPIRequestBytes (413) on /api/jmap/api via Content-Length
+	bigAPI := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mail/api/jmap/api", strings.NewReader("{}"))
+	bigAPI.Header.Set("Content-Type", "application/json")
+	bigAPI.ContentLength = MaxAPIRequestBytes + 1
+	bigAPIRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigAPIRec, bigAPI)
+	if bigAPIRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized Content-Length on /api/jmap/api, got %d: %s", bigAPIRec.Code, bigAPIRec.Body.String())
+	}
+
+	// 5. MaxAPIRequestBytes (413) on /api/jmap/api via streamed body (unknown Content-Length)
+	oversized := bytes.NewReader(bytes.Repeat([]byte("a"), MaxAPIRequestBytes+1))
+	bigStreamAPI := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mail/api/jmap/api", oversized)
+	bigStreamAPI.Header.Set("Content-Type", "application/json")
+	bigStreamAPI.ContentLength = -1
+	bigStreamAPIRec := httptest.NewRecorder()
+	srv.ServeHTTP(bigStreamAPIRec, bigStreamAPI)
+	if bigStreamAPIRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized streamed body on /api/jmap/api, got %d: %s", bigStreamAPIRec.Code, bigStreamAPIRec.Body.String())
 	}
 }
 
@@ -366,7 +513,7 @@ func TestProxyBootstrapCachingUploadDownloadSSE(t *testing.T) {
 	defer upstream.Close()
 	upstreamURL = upstream.URL
 
-	srv := New(testConfig(func(c *ServerConfig) {
+	srv := New(testConfig(t, func(c *ServerConfig) {
 		c.StalwartInternalURL = upstreamURL
 	}))
 	ts := httptest.NewServer(srv)
@@ -542,7 +689,7 @@ func TestRootBasePath(t *testing.T) {
 		"index.html":        {Data: []byte("<!doctype html><html><head><title>QM</title></head><body>ok</body></html>")},
 		"assets/app-123.js": {Data: []byte("console.log('root-ok')")},
 	}
-	srv := NewWithAssets(testConfig(func(c *ServerConfig) {
+	srv := NewWithAssets(testConfig(t, func(c *ServerConfig) {
 		c.BasePath = ""
 		c.StalwartInternalURL = upstream.URL
 	}), memFS)
@@ -690,9 +837,13 @@ func TestSessionDiscoveryDecoupledFromFirstCallerCancel(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	p := newJmapProxy(testConfig(func(c *ServerConfig) {
+	p := newJmapProxy(testConfig(t, func(c *ServerConfig) {
 		c.StalwartInternalURL = upstream.URL
 	}))
+	coalesced := make(chan struct{})
+	p.onCoalesceWait = func() {
+		close(coalesced)
+	}
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	errCh1 := make(chan error, 1)
@@ -713,8 +864,8 @@ func TestSessionDiscoveryDecoupledFromFirstCallerCancel(t *testing.T) {
 		resCh2 <- res2{s, err}
 	}()
 
-	// Give caller 2 a moment to coalesce onto inFlight, then cancel caller 1
-	time.Sleep(20 * time.Millisecond)
+	// Deterministically wait until caller 2 has coalesced onto inFlight, then cancel caller 1
+	<-coalesced
 	cancel1()
 	if err := <-errCh1; err == nil {
 		t.Fatal("expected caller 1 to fail with context.Canceled")

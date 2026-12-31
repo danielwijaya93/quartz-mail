@@ -32,8 +32,10 @@ jobs:
       - name: Verification gate
         run: |
           npm run typecheck
-          npm test
+          npm run lint
+          npm run test:coverage
           npm run build
+          test -z "$(gofmt -l cmd internal)"
           go vet ./...
-          go test -race ./...
+          go test -race -cover ./...
           make build-go

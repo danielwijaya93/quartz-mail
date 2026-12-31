@@ -10,7 +10,7 @@
 ## Verification Gate
 Run before every commit / release:
 ```bash
-npm run typecheck && npm test && npm run build && go vet ./... && go test -race ./... && make build-go
+npm run typecheck && npm run lint && npm run test:coverage && npm run build && test -z "$(gofmt -l cmd internal)" && go vet ./... && go test -race -cover ./... && make build-go
 ```
 Run `make clean` after verifying the binary if you want to clear `internal/server/clientdist/` and `dist/quartz-mail` (both are gitignored).
 

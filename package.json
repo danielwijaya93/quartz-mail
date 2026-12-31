@@ -11,7 +11,9 @@
     "build:client": "vite build",
     "build:go": "make build-go",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint src tests",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest"
   },
   "dependencies": {
@@ -22,13 +24,16 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@tailwindcss/vite": "^4.1.3",
     "@types/dompurify": "^3.2.0",
     "@types/node": "^22.14.0",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.1.2",
+    "@vitest/coverage-v8": "^5.1.2",
     "concurrently": "^9.1.2",
+    "happy-dom": "^21.0.4",
     "tailwindcss": "^4.1.3",
     "typescript": "^5.8.3",
     "vite": "^6.2.6",

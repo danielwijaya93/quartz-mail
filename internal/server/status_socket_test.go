@@ -2,11 +2,17 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatusSocketServer_WorkflowAndProgress(t *testing.T) {
@@ -227,5 +233,198 @@ func TestStatusSocketServer_PublicRedirectAndRecentFallback(t *testing.T) {
 		bytes.NewBufferString(`{"rfc_message_id":"<sent-42@example.com>","status":"qz-running"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with public redirect + recent fallback, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRemoteHTTPHandler_BearerAuth(t *testing.T) {
+	srv := NewStatusSocketServer(ServerConfig{
+		StalwartInternalURL: "http://127.0.0.1:9",
+		JmapUsername:        "user@example.com",
+		JmapPassword:        "secret",
+	})
+	handler := srv.RemoteHTTPHandler("/mail/api/agent", "super-secret-token")
+
+	// Missing Authorization header -> 401
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/mail/api/agent/health", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for missing token, got %d", rec.Code)
+	}
+
+	// Wrong scheme -> 401
+	reqBasic := httptest.NewRequest(http.MethodGet, "/mail/api/agent/health", nil)
+	reqBasic.Header.Set("Authorization", "Basic c3VwZXItc2VjcmV0LXRva2Vu")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqBasic)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-Bearer auth, got %d", rec.Code)
+	}
+
+	// Wrong Bearer token -> 401
+	reqWrong := httptest.NewRequest(http.MethodGet, "/mail/api/agent/health", nil)
+	reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqWrong)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong token, got %d", rec.Code)
+	}
+
+	// Empty configured token -> 401 even with Bearer header
+	emptyHandler := srv.RemoteHTTPHandler("/mail/api/agent", "")
+	reqEmpty := httptest.NewRequest(http.MethodGet, "/mail/api/agent/health", nil)
+	reqEmpty.Header.Set("Authorization", "Bearer ")
+	rec = httptest.NewRecorder()
+	emptyHandler.ServeHTTP(rec, reqEmpty)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when configured token is empty, got %d", rec.Code)
+	}
+
+	// Valid Bearer token -> 200
+	reqOK := httptest.NewRequest(http.MethodGet, "/mail/api/agent/health", nil)
+	reqOK.Header.Set("Authorization", "Bearer super-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, reqOK)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		t.Fatalf("expected 200 ok:true for valid token, got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStartStatusSocketWithServer_PeerUIDLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("SO_PEERCRED peer UID check is Linux-specific")
+	}
+
+	dialUnixHealth := func(sockPath string) (*http.Response, error) {
+		client := &http.Client{
+			Timeout: 2 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		}
+		return client.Get("http://unix/v1/health")
+	}
+
+	waitForSocket := func(t *testing.T, sockPath string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(sockPath); err == nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("socket %s did not appear in time", sockPath)
+	}
+
+	// 1. Current UID allowed -> 200
+	sockOK := filepath.Join(t.TempDir(), "status-ok.sock")
+	ctxOK, cancelOK := context.WithCancel(context.Background())
+	errChOK := make(chan error, 1)
+	cfgOK := ServerConfig{
+		StatusSocketPath:       sockOK,
+		StatusSocketAllowedUID: os.Getuid(),
+		StalwartInternalURL:    "http://127.0.0.1:9",
+		JmapUsername:           "user@example.com",
+		JmapPassword:           "secret",
+	}
+	go func() {
+		errChOK <- StartStatusSocketWithServer(ctxOK, cfgOK, NewStatusSocketServer(cfgOK))
+	}()
+	waitForSocket(t, sockOK)
+
+	resp, err := dialUnixHealth(sockOK)
+	if err != nil {
+		cancelOK()
+		t.Fatalf("expected current UID to be allowed, got err: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		cancelOK()
+		t.Fatalf("expected 200 from status socket, got %d", resp.StatusCode)
+	}
+	cancelOK()
+	if err := <-errChOK; err != nil {
+		t.Fatalf("StartStatusSocketWithServer shutdown error: %v", err)
+	}
+
+	// 2. Mismatched UID rejected (skip only if running as root since UID 0 is always permitted)
+	if os.Getuid() == 0 {
+		t.Skip("running as root (UID 0 is always allowed by checkPeerUID)")
+	}
+	sockDeny := filepath.Join(t.TempDir(), "status-deny.sock")
+	ctxDeny, cancelDeny := context.WithCancel(context.Background())
+	errChDeny := make(chan error, 1)
+	cfgDeny := ServerConfig{
+		StatusSocketPath:       sockDeny,
+		StatusSocketAllowedUID: os.Getuid() + 1,
+		StalwartInternalURL:    "http://127.0.0.1:9",
+		JmapUsername:           "user@example.com",
+		JmapPassword:           "secret",
+	}
+	go func() {
+		errChDeny <- StartStatusSocketWithServer(ctxDeny, cfgDeny, NewStatusSocketServer(cfgDeny))
+	}()
+	waitForSocket(t, sockDeny)
+
+	respDeny, errDeny := dialUnixHealth(sockDeny)
+	if errDeny == nil {
+		_ = respDeny.Body.Close()
+		cancelDeny()
+		t.Fatalf("expected mismatched UID connection to be rejected, got HTTP %d", respDeny.StatusCode)
+	}
+	cancelDeny()
+	if err := <-errChDeny; err != nil {
+		t.Fatalf("StartStatusSocketWithServer deny shutdown error: %v", err)
+	}
+}
+
+func TestCheckEmailSetErrors(t *testing.T) {
+	// Clean response -> nil
+	if err := checkEmailSetErrors([][]any{
+		{"Email/set", map[string]any{"updated": map[string]any{"e1": nil}}, "s"},
+	}); err != nil {
+		t.Fatalf("expected nil for clean Email/set, got %v", err)
+	}
+
+	// notCreated -> error
+	if err := checkEmailSetErrors([][]any{
+		{"Email/set", map[string]any{
+			"notCreated": map[string]any{"p1": map[string]any{"type": "invalidProperties"}},
+		}, "p"},
+	}); err == nil || !strings.Contains(err.Error(), "notCreated") {
+		t.Fatalf("expected notCreated error, got %v", err)
+	}
+
+	// notUpdated -> error
+	if err := checkEmailSetErrors([][]any{
+		{"Email/set", map[string]any{
+			"notUpdated": map[string]any{"e1": map[string]any{"type": "forbidden"}},
+		}, "s"},
+	}); err == nil || !strings.Contains(err.Error(), "notUpdated") {
+		t.Fatalf("expected notUpdated error, got %v", err)
+	}
+
+	// notDestroyed with only notFound -> ignored (nil)
+	if err := checkEmailSetErrors([][]any{
+		{"Email/set", map[string]any{
+			"notDestroyed": map[string]any{"e1": map[string]any{"type": "notFound"}},
+		}, "d"},
+	}); err != nil {
+		t.Fatalf("expected notFound in notDestroyed to be ignored, got %v", err)
+	}
+
+	// notDestroyed with mixed notFound + real error -> error containing only real error
+	err := checkEmailSetErrors([][]any{
+		{"Email/set", map[string]any{
+			"notDestroyed": map[string]any{
+				"e1": map[string]any{"type": "notFound"},
+				"e2": map[string]any{"type": "forbidden"},
+			},
+		}, "d"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "notDestroyed") || !strings.Contains(err.Error(), "e2") || strings.Contains(err.Error(), "e1") {
+		t.Fatalf("expected notDestroyed error for e2 only, got %v", err)
 	}
 }

@@ -65,7 +65,11 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 	}
 
 	proxy := newJmapProxy(cfg)
-	webPush, _ := NewWebPushManager(cfg.JmapUsername, "")
+	statePath := ""
+	if dir := strings.TrimSpace(cfg.StateDir); dir != "" {
+		statePath = filepath.Join(dir, "webpush.json")
+	}
+	webPush, _ := NewWebPushManager(cfg.JmapUsername, statePath)
 	statusSrv := NewStatusSocketServerWithPush(cfg, webPush)
 	basePath := cfg.BasePath
 

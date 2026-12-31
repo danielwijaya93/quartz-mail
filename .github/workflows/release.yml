@@ -31,7 +31,10 @@ jobs:
         run: |
           npm ci
           npm run typecheck
+          npm run lint
           npm test
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
           go test -race ./...
 
       - name: Build frontend once
