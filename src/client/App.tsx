@@ -4,6 +4,7 @@ import type { EmailAddress, EmailBodyPart, EmailFull } from '../shared/jmap-type
 import { WORKFLOW_STATUS_META } from '../shared/workflow.js';
 import { stripHtmlToText, type UploadedAttachment } from './jmap/compose.js';
 import { useMailApp } from './state/useMailApp.js';
+import { newComposeDraftKey } from './utils/drafts.js';
 import { resolveDisplayContact } from './utils/contacts.js';
 import { cleanPreviewSnippet } from './utils/format.js';
 import {
@@ -263,7 +264,7 @@ export function App() {
 
       if (e.key === 'c') {
         e.preventDefault();
-        setComposeInit({ draftKey: 'new' });
+        setComposeInit({ draftKey: newComposeDraftKey() });
         setComposeOpen(true);
         return;
       }
@@ -522,7 +523,7 @@ export function App() {
           onCloseMobile={() => setMobileSidebarOpen(false)}
           onNavigate={app.navigateTo}
           onCompose={(to) => {
-            setComposeInit({ to: to ?? defaultComposeTo, draftKey: 'new' });
+            setComposeInit({ to: to ?? defaultComposeTo, draftKey: newComposeDraftKey() });
             setComposeOpen(true);
           }}
         />

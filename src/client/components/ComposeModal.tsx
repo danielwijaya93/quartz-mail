@@ -5,6 +5,7 @@ import type { EmailAddress } from '../../shared/jmap-types.js';
 import type { JmapClient } from '../jmap/client.js';
 import type { ComposePayload, UploadedAttachment } from '../jmap/compose.js';
 import { ComposerForm } from './ComposerForm.js';
+import { newComposeDraftKey } from '../utils/drafts.js';
 
 interface ComposeModalProps {
   open: boolean;
@@ -33,7 +34,7 @@ export function ComposeModal({
   initialBody,
   initialAttachments,
   replaceDraftId,
-  draftKey = 'new',
+  draftKey,
   skipRestoreDraft = false,
   config,
   client,
@@ -43,6 +44,8 @@ export function ComposeModal({
   onSaveDraft,
   onDiscardDraft,
 }: ComposeModalProps) {
+  const [fallbackDraftKey] = useState(newComposeDraftKey);
+  const effectiveDraftKey = draftKey ?? fallbackDraftKey;
   const [expanded, setExpanded] = useState(false);
   const [closeSignal, setCloseSignal] = useState(0);
 
@@ -84,7 +87,7 @@ export function ComposeModal({
       </div>
 
       <ComposerForm
-        key={replaceDraftId || draftKey}
+        key={replaceDraftId || effectiveDraftKey}
         config={config}
         client={client}
         knownContacts={knownContacts}
@@ -94,7 +97,7 @@ export function ComposeModal({
         initialBody={initialBody}
         initialAttachments={initialAttachments}
         replaceDraftId={replaceDraftId}
-        draftKey={draftKey}
+        draftKey={effectiveDraftKey}
         skipRestoreDraft={skipRestoreDraft}
         borderless
         fillHeight

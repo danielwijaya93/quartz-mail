@@ -16,6 +16,15 @@ function storageKey(key: string): string {
   return `${DRAFT_PREFIX}${key}`;
 }
 
+/** Fresh identity for each new (non-reply) composition, so Compose never resumes a previous new-mail draft. */
+export function newComposeDraftKey(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return `new-${cryptoObj.randomUUID()}`;
+  }
+  return `new-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function loadSavedDraft(key: string): SavedDraft | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
