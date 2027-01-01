@@ -5,7 +5,6 @@ import {
   Copy,
   Download,
   Eye,
-  FileEdit,
   Image as ImageIcon,
   Paperclip,
   Reply,
@@ -161,6 +160,17 @@ export const MessageCard = memo(function MessageCard({
     return () => window.removeEventListener('message', onMessage);
   }, [expanded, onNotify, preparedHtml]);
 
+  // Drafts edit in place: clicking the expanded body opens the inline
+  // composer in the thread. Buttons keep their own actions (handler bails);
+  // links in a draft body edit instead of navigating. Non-drafts unaffected.
+  const handleDraftBodyClick = (e: React.MouseEvent) => {
+    if (!isDraft || !onEditDraft) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    if (target.closest('a')) e.preventDefault();
+    onEditDraft(email);
+  };
+
   const handleCopyMessageText = () => {
     const raw = textValue?.value?.trim()
       ? textValue.value
@@ -262,16 +272,6 @@ export const MessageCard = memo(function MessageCard({
                 {formatFullDateTime(email.receivedAt)}
               </span>
               <span className="mr-1 sm:hidden tabular-nums">{formatListTime(email.receivedAt)}</span>
-              {isDraft && onEditDraft && (
-                <button
-                  type="button"
-                  onClick={() => onEditDraft(email)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--accent-bg)] text-[var(--accent)] font-medium hover:brightness-95 cursor-pointer mr-1"
-                >
-                  <FileEdit className="w-3.5 h-3.5" />
-                  Edit draft
-                </button>
-              )}
               <button
                 type="button"
                 onClick={handleCopyMessageText}
@@ -343,8 +343,12 @@ export const MessageCard = memo(function MessageCard({
         </div>
       )}
 
-      {/* Body */}
-      <div className="mt-4 ml-0 sm:ml-12">
+      {/* Body — drafts: click to edit inline (see handleDraftBodyClick) */}
+      <div
+        onClick={isDraft && onEditDraft ? handleDraftBodyClick : undefined}
+        title={isDraft && onEditDraft ? 'Click to edit draft' : undefined}
+        className={`mt-4 ml-0 sm:ml-12 ${isDraft && onEditDraft ? 'cursor-text' : ''}`}
+      >
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
@@ -354,7 +358,15 @@ export const MessageCard = memo(function MessageCard({
               title={`Message from ${sender.shorthand}`}
               sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
               srcDoc={preparedHtml.srcDoc}
-              style={{ width: '100%', height: `${iframeHeight}px`, border: 0, display: 'block' }}
+              style={{
+                width: '100%',
+                height: `${iframeHeight}px`,
+                border: 0,
+                display: 'block',
+                // Drafts edit on body click; clicks inside the sandboxed
+                // iframe never reach the parent, so let them pass through.
+                pointerEvents: isDraft && onEditDraft ? 'none' : undefined,
+              }}
             />
             {htmlSplit?.quoted && (
               <button
@@ -407,7 +419,10 @@ export const MessageCard = memo(function MessageCard({
 
         {/* Attachments */}
         {visibleAttachments.length > 0 && (
-          <div className="mt-4 pt-3 border-t border-[var(--border)] flex flex-wrap gap-2">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-4 pt-3 border-t border-[var(--border)] flex flex-wrap gap-2"
+          >
             {visibleAttachments.map((att, idx) => {
               const name = att.name || `attachment-${idx + 1}`;
               const downloadHref = client.buildDownloadUrl(att.blobId!, name, att.type, true);

@@ -24,8 +24,10 @@ import {
 } from '../../shared/workflow.js';
 import type { JmapClient } from '../jmap/client.js';
 import {
+  buildDraftInitials,
   buildForwardContent,
   computeReplyRecipients,
+  findThreadingParent,
   type ComposePayload,
   type UploadedAttachment,
 } from '../jmap/compose.js';
@@ -64,7 +66,6 @@ interface ThreadViewProps {
   onToggleStarMessage: (emailId: string) => void;
   onClearWorkflowStatus?: () => void;
   onLoadFullBody: (emailId: string) => void;
-  onEditDraft: (email: EmailFull) => void;
   onSend: (payload: ComposePayload) => Promise<void>;
   onSaveDraft?: (payload: ComposePayload) => Promise<string>;
   onDiscardDraft?: (draftId: string) => Promise<void>;
@@ -103,7 +104,6 @@ export function ThreadView({
   onToggleStarMessage,
   onClearWorkflowStatus,
   onLoadFullBody,
-  onEditDraft,
   onSend,
   onSaveDraft,
   onDiscardDraft,
@@ -111,6 +111,10 @@ export function ThreadView({
   onNotify,
 }: ThreadViewProps) {
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
+  // Snapshot of the draft being edited inline (null when none). Kept as the
+  // object clicked, not just an id: autosave replaces the server draft id,
+  // and the composer must survive that swap without remounting.
+  const [editingDraft, setEditingDraft] = useState<EmailFull | null>(null);
   const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
   // Progress draft ids change on every upsert (card remounts), so the
   // expanded-steps preference lives here, keyed to the viewed thread.
@@ -121,6 +125,7 @@ export function ThreadView({
   // Reset inline reply & middle collapse when switching threads
   useEffect(() => {
     setReplyState(null);
+    setEditingDraft(null);
     setShowMiddleCollapsed(false);
     setProgressExpanded(false);
   }, [threadId]);
@@ -134,11 +139,12 @@ export function ThreadView({
 
   const progressDrafts = emails.filter((e) => isProgressDraft(e));
   const allRegularEmails = emails.filter((e) => !isProgressDraft(e));
-  // Hide $draft cards while the inline reply composer is open: its autosave
-  // draft (in the Drafts mailbox) would otherwise render as a duplicate card
-  // above the composer. Forwarding does not edit that draft, so keep it visible.
+  // Hide $draft cards while the inline reply or edit-draft composer is open:
+  // its autosave draft (in the Drafts mailbox) would otherwise render as a
+  // duplicate card above the composer. Forwarding does not edit that draft,
+  // so keep it visible.
   const regularEmails = getVisibleThreadEmails(allRegularEmails, {
-    hideDrafts: replyState !== null && replyState.mode !== 'forward',
+    hideDrafts: editingDraft !== null || (replyState !== null && replyState.mode !== 'forward'),
   });
   const latestNonDraft = [...allRegularEmails].reverse().find((e) => !e.keywords['$draft']);
   const latest = latestNonDraft ?? allRegularEmails[allRegularEmails.length - 1] ?? emails[emails.length - 1];
@@ -148,6 +154,7 @@ export function ThreadView({
     if (replyTrigger > 0 && replyTrigger !== lastReplyTriggerRef.current && latest) {
       lastReplyTriggerRef.current = replyTrigger;
       setReplyState({ mode: 'reply', target: latest });
+      setEditingDraft(null);
     }
   }, [replyTrigger, latest]);
 
@@ -369,8 +376,14 @@ export function ThreadView({
                       loadingBody={loadingBodyIds.has(email.id)}
                       onToggleExpand={() => onToggleExpand(email.id)}
                       onToggleStar={() => onToggleStarMessage(email.id)}
-                      onReply={(target) => setReplyState({ mode: 'reply', target })}
-                      onEditDraft={onEditDraft}
+                      onReply={(target) => {
+                        setEditingDraft(null);
+                        setReplyState({ mode: 'reply', target });
+                      }}
+                      onEditDraft={(target) => {
+                        setReplyState(null);
+                        setEditingDraft(target);
+                      }}
                       onLoadFullBody={() => onLoadFullBody(email.id)}
                       onPreviewAttachment={onPreviewAttachment}
                       onNotify={onNotify}
@@ -427,7 +440,33 @@ export function ThreadView({
             {/* Bottom Gmail-style Reply / Reply All / Forward actions or Inline Composer */}
             {latest && (
               <div className="px-4 sm:px-5 pt-4">
-                {replyState ? (
+                {editingDraft ? (
+                  (() => {
+                    const init = buildDraftInitials(editingDraft);
+                    return (
+                      <ComposerForm
+                        key={`edit-draft-${editingDraft.id}`}
+                        config={config}
+                        client={client}
+                        knownContacts={knownContacts}
+                        initialTo={init.to}
+                        initialCc={init.cc}
+                        initialSubject={init.subject}
+                        initialBody={init.body}
+                        initialAttachments={init.attachments}
+                        replyToEmail={findThreadingParent(editingDraft, allRegularEmails)}
+                        replaceDraftId={editingDraft.id}
+                        draftKey={`draft-${editingDraft.id}`}
+                        skipRestoreDraft
+                        autoFocusBody
+                        onSend={onSend}
+                        onSaveDraft={onSaveDraft}
+                        onDiscardDraft={onDiscardDraft}
+                        onCancel={() => setEditingDraft(null)}
+                      />
+                    );
+                  })()
+                ) : replyState ? (
                   (() => {
                     const init = buildReplyInitials(replyState.mode, replyState.target);
                     return (

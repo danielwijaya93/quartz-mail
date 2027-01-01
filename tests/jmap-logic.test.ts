@@ -4,7 +4,9 @@ import type { EmailFull, EmailMetadata, Mailbox, Thread } from '../src/shared/jm
 import { applyMailboxDelta, type JmapClient } from '../src/client/jmap/client.js';
 import {
   buildDraftAndSubmissionCalls,
+  buildDraftInitials,
   buildDraftOnlyCalls,
+  findThreadingParent,
   buildForwardContent,
   buildThreadingHeaders,
   computeReplyRecipients,
@@ -138,6 +140,85 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     ]);
 
     expect(stripHtmlToText('<div>Line 1<br/>Line 2</div>')).toBe('Line 1\nLine 2');
+  });
+
+  it('builds inline-edit initials from a draft: text body, then HTML, then preview', () => {
+    const base = {
+      id: 'd1',
+      threadId: 't-d',
+      mailboxIds: { 'mb-drafts': true },
+      keywords: { $draft: true, $seen: true },
+      receivedAt: '2026-12-25T10:00:00Z',
+      preview: 'Preview fallback',
+      hasAttachment: true,
+      to: [{ email: 'quartz@example.internal' }],
+      cc: [{ email: 'other@example.com' }],
+      subject: '  Draft subject  ',
+      attachments: [
+        { blobId: 'blob-1', name: 'a.pdf', type: 'application/pdf', size: 10 },
+        { name: 'no-blob.txt', type: 'text/plain', size: 5 },
+      ],
+    } satisfies EmailFull;
+
+    const withText: EmailFull = {
+      ...base,
+      textBody: [{ partId: 'p-text', type: 'text/plain', size: 5 }],
+      htmlBody: [{ partId: 'p-html', type: 'text/html', size: 5 }],
+      bodyValues: {
+        'p-text': { value: 'Plain body', isEncodingProblem: false, isTruncated: false },
+        'p-html': { value: '<p>Html body</p>', isEncodingProblem: false, isTruncated: false },
+      },
+    };
+    const initials = buildDraftInitials(withText);
+    expect(initials.body).toBe('Plain body');
+    expect(initials.subject).toBe('Draft subject');
+    expect(initials.attachments).toEqual([
+      { blobId: 'blob-1', name: 'a.pdf', type: 'application/pdf', size: 10 },
+    ]);
+
+    const htmlOnly: EmailFull = {
+      ...base,
+      to: null,
+      cc: null,
+      subject: null,
+      attachments: [],
+      htmlBody: [{ partId: 'p-html', type: 'text/html', size: 5 }],
+      bodyValues: {
+        'p-html': { value: '<p>Hello <b>team</b>,</p>', isEncodingProblem: false, isTruncated: false },
+      },
+    };
+    const htmlInitials = buildDraftInitials(htmlOnly);
+    expect(htmlInitials.body).toContain('Hello team,');
+    expect(htmlInitials.to).toEqual([]);
+    expect(htmlInitials.cc).toEqual([]);
+    expect(htmlInitials.subject).toBe('');
+
+    expect(buildDraftInitials({ ...base, attachments: [] }).body).toBe('Preview fallback');
+  });
+
+  it('resolves a reply-origin draft parent for threading, and none for standalone drafts', () => {
+    const parent: EmailFull = {
+      id: 'e-parent',
+      threadId: 't1',
+      mailboxIds: {},
+      keywords: {},
+      receivedAt: '2026-12-25T10:00:00Z',
+      preview: '',
+      hasAttachment: false,
+      messageId: ['<parent@example.internal>'],
+    };
+    const replyDraft: EmailFull = {
+      ...parent,
+      id: 'd-reply',
+      keywords: { $draft: true },
+      messageId: ['<draft@example.internal>'],
+      inReplyTo: ['parent@example.internal'],
+    };
+    const standalone: EmailFull = { ...replyDraft, id: 'd-new', inReplyTo: null };
+
+    expect(findThreadingParent(replyDraft, [parent, replyDraft])?.id).toBe('e-parent');
+    expect(findThreadingParent(standalone, [parent, standalone])).toBeUndefined();
+    expect(findThreadingParent(replyDraft, [replyDraft])).toBeUndefined();
   });
 
   it('creates draft in drafts mailbox and moves to sent via onSuccessUpdateEmail', () => {
