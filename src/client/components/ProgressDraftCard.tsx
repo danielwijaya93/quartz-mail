@@ -5,7 +5,6 @@ import {
   ChevronDown,
   Loader2,
   ShieldAlert,
-  Trash2,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { ClientConfig } from '../../shared/config-types.js';
@@ -18,14 +17,14 @@ interface ProgressDraftCardProps {
   email: EmailFull;
   config: ClientConfig;
   loadingBody: boolean;
-  onDiscard?: (draftId: string) => Promise<void>;
   expanded?: boolean;
   onToggleExpanded?: () => void;
 }
 
 const MAX_COLLAPSED_STEPS = 5;
-// Quartz collapses long runs into a synthetic first step; fold it into the
-// counts instead of rendering it as a fake step.
+// Quartz collapses long runs into a synthetic first step; never render it
+// as a fake step. (The timeline is append-only progress — there is no
+// done/total fraction, because the total is discovered, not planned.)
 const EARLIER_STEPS_RE = /^Completed (\d+) earlier step\(s\)$/;
 
 function extractPlainText(email: EmailFull): string {
@@ -47,6 +46,21 @@ function formatRemaining(ms: number): string {
   if (h > 0) return `in ${h}h ${m}m`;
   if (m > 0) return `in ${m}m ${String(s).padStart(2, '0')}s`;
   return `in ${s}s`;
+}
+
+// Deep-link the sudo page with an intent hint (?action=approve|deny). The
+// sudo page auto-starts the biometric ceremony for approve (WebAuthn must
+// run on that origin; the fingerprint itself confirms intent) and merely
+// arms the Deny button for deny (no biometric proof — keep a confirming tap
+// on the sudo page, where the exact command is visible).
+function approvalActionUrl(rawUrl: string, action: 'approve' | 'deny'): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    u.searchParams.set('action', action);
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 // Collapsed view: last 2 done steps + the active/error step + pending steps
@@ -79,7 +93,6 @@ export function ProgressDraftCard({
   email,
   config,
   loadingBody,
-  onDiscard,
   expanded = false,
   onToggleExpanded,
 }: ProgressDraftCardProps) {
@@ -91,28 +104,18 @@ export function ProgressDraftCard({
   const needsApproval = Boolean(email.keywords['qz-needs-approval'] || parsed.approval);
   const isError = Boolean(email.keywords['qz-error']);
 
-  let earlierCompleted = 0;
-  const steps = parsed.steps.filter((step) => {
-    const match = step.state === 'done' ? EARLIER_STEPS_RE.exec(step.text.trim()) : null;
-    if (match) {
-      earlierCompleted += Number.parseInt(match[1]!, 10) || 0;
-      return false;
-    }
-    return true;
-  });
-  const doneCount = earlierCompleted + steps.filter((s) => s.state === 'done').length;
-  const totalCount = earlierCompleted + steps.length;
-
-  const activeStep = [...steps].reverse().find((s) => s.state === 'active' || s.state === 'error');
-  const headerStatus = needsApproval
-    ? 'Paused · waiting for you'
-    : isError
-      ? 'Stopped · error'
-      : activeStep
-        ? activeStep.text
-        : parsed.statusLine || 'Working…';
+  const steps = parsed.steps.filter(
+    (step) => !(step.state === 'done' && EARLIER_STEPS_RE.test(step.text.trim())),
+  );
 
   const accentBar = needsApproval ? 'bg-rose-600 dark:bg-rose-400' : isError ? 'bg-[var(--danger)]' : 'bg-[var(--accent)]';
+  // Left edge only earns its place when attention is needed; while merely
+  // working the pill already carries the state colour.
+  const accentEdge = needsApproval
+    ? 'bg-rose-600 dark:bg-rose-400'
+    : isError
+      ? 'bg-[var(--danger)]'
+      : 'bg-transparent';
   const accentText = needsApproval
     ? 'text-rose-600 dark:text-rose-400'
     : isError
@@ -140,14 +143,12 @@ export function ProgressDraftCard({
     return () => clearInterval(timer);
   }, [hasExpiry]);
 
-  const progressPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
-
   return (
     <section
       aria-label="Live agent progress"
       className="relative overflow-hidden mx-4 sm:mx-5 my-3 rounded-[14px] border border-[var(--border)] bg-[var(--surface)]"
     >
-      <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-[3px] ${accentBar}`} />
+      <span aria-hidden="true" className={`absolute inset-y-0 left-0 w-[3px] ${accentEdge}`} />
       <div className="px-4 py-3.5 sm:px-5">
         <div className="flex items-center gap-2.5 min-w-0">
           <span
@@ -157,7 +158,6 @@ export function ProgressDraftCard({
             {agentLabel.charAt(0).toUpperCase() || '?'}
           </span>
           <span className="text-sm font-bold text-[var(--fg)] shrink-0">{agentLabel}</span>
-          <span className="text-[13px] text-[var(--fg-muted)] truncate">{headerStatus}</span>
           <span className="ml-auto flex items-center gap-2 shrink-0">
             <span
               aria-hidden="true"
@@ -166,29 +166,8 @@ export function ProgressDraftCard({
             <span className={`text-[10px] font-bold tracking-[0.12em] ${accentText}`}>
               {needsApproval ? 'NEEDS YOU' : isError ? 'ERROR' : 'LIVE'}
             </span>
-            {totalCount > 0 && (
-              <span className="text-xs text-[var(--fg-muted)] tabular-nums">
-                {doneCount}/{totalCount}
-              </span>
-            )}
           </span>
         </div>
-
-        {totalCount > 0 && (
-          <div
-            role="progressbar"
-            aria-valuenow={doneCount}
-            aria-valuemin={0}
-            aria-valuemax={totalCount}
-            aria-label={`${doneCount} of ${totalCount} steps complete`}
-            className="h-[3px] rounded-full bg-[var(--border)] mt-3 mb-2 overflow-hidden"
-          >
-            <div
-              className={`h-full rounded-full transition-[width] duration-500 ${accentBar}`}
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-        )}
 
         {loadingBody && parsed.steps.length === 0 && parsed.notes.length === 0 ? (
           <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)] py-1">
@@ -198,7 +177,7 @@ export function ProgressDraftCard({
         ) : (
           <>
             {visibleSteps.length > 0 && (
-              <ul className="mt-1.5">
+              <ul className="mt-3">
                 {visibleSteps.map(({ step, idx }, visibleIdx) => {
                   const isLastVisible = visibleIdx === visibleSteps.length - 1;
                   const text =
@@ -314,34 +293,28 @@ export function ProgressDraftCard({
                     )}
                   </div>
                 </div>
-                <a
-                  href={parsed.approval.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shrink-0 transition-colors w-full sm:w-auto"
-                >
-                  <span>Review &amp; approve</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </a>
+                <div className="flex gap-2 shrink-0 w-full sm:w-auto">
+                  <a
+                    href={approvalActionUrl(parsed.approval.url, 'deny')}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 sm:flex-none inline-flex items-center justify-center px-3.5 py-2 rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-semibold transition-colors"
+                  >
+                    <span>Deny</span>
+                  </a>
+                  <a
+                    href={approvalActionUrl(parsed.approval.url, 'approve')}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition-colors"
+                  >
+                    <span>Approve</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </a>
+                </div>
               </div>
             )}
 
-            <div className="mt-3 pt-2.5 border-t border-[var(--border)] flex items-center justify-between gap-3 text-[11.5px] text-[var(--fg-subtle)]">
-              <span>This card disappears when the final reply arrives</span>
-              {onDiscard && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onDiscard(email.id).catch(() => {});
-                  }}
-                  title="Discard stale progress draft"
-                  className="inline-flex items-center gap-1 hover:text-[var(--danger)] cursor-pointer shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Discard</span>
-                </button>
-              )}
-            </div>
           </>
         )}
       </div>
