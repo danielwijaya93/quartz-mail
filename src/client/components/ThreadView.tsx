@@ -112,6 +112,9 @@ export function ThreadView({
 }: ThreadViewProps) {
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
   const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
+  // Progress draft ids change on every upsert (card remounts), so the
+  // expanded-steps preference lives here, keyed to the viewed thread.
+  const [progressExpanded, setProgressExpanded] = useState(false);
   const latestRef = useRef<HTMLDivElement | null>(null);
   const lastReplyTriggerRef = useRef(replyTrigger);
 
@@ -119,6 +122,7 @@ export function ThreadView({
   useEffect(() => {
     setReplyState(null);
     setShowMiddleCollapsed(false);
+    setProgressExpanded(false);
   }, [threadId]);
 
   // Auto-scroll to latest expanded message when conversation loads
@@ -415,6 +419,8 @@ export function ThreadView({
                   config={config}
                   loadingBody={loadingBodyIds.has(draft.id)}
                   onDiscard={onDiscardDraft}
+                  expanded={progressExpanded}
+                  onToggleExpanded={() => setProgressExpanded((v) => !v)}
                 />
               </div>
             ))}
