@@ -418,7 +418,6 @@ export function ThreadView({
                   email={draft}
                   config={config}
                   loadingBody={loadingBodyIds.has(draft.id)}
-                  onDiscard={onDiscardDraft}
                   expanded={progressExpanded}
                   onToggleExpanded={() => setProgressExpanded((v) => !v)}
                 />
