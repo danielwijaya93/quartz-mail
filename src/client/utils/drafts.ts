@@ -61,6 +61,24 @@ export function saveDraftToStorage(key: string, draft: Omit<SavedDraft, 'updated
   }
 }
 
+/**
+ * Emails to render as message cards in a thread.
+ *
+ * While an inline reply composer is open, the composer's debounced autosave
+ * creates/replaces a server-side $draft in the Drafts mailbox. That same
+ * draft belongs to this thread, so rendering it as a card duplicates the
+ * composer on the same screen (and shifts the view mid-typing). Hide $draft
+ * cards while composing — render-only: the draft stays in the Drafts mailbox
+ * and reappears here once the composer closes (with its Edit-draft action).
+ */
+export function getVisibleThreadEmails<T extends { keywords: Record<string, boolean> }>(
+  emails: readonly T[],
+  options: { hideDrafts: boolean },
+): T[] {
+  if (!options.hideDrafts) return [...emails];
+  return emails.filter((e) => !e.keywords['$draft']);
+}
+
 export function clearSavedDraft(key: string): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {

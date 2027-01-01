@@ -29,6 +29,7 @@ import {
   type ComposePayload,
   type UploadedAttachment,
 } from '../jmap/compose.js';
+import { getVisibleThreadEmails } from '../utils/drafts.js';
 import { getConversationPlaceholder } from '../utils/listState.js';
 import { ComposerForm } from './ComposerForm.js';
 import { MessageCard } from './MessageCard.js';
@@ -128,9 +129,15 @@ export function ThreadView({
   }, [loading, threadId, emails.length]);
 
   const progressDrafts = emails.filter((e) => isProgressDraft(e));
-  const regularEmails = emails.filter((e) => !isProgressDraft(e));
-  const latestNonDraft = [...regularEmails].reverse().find((e) => !e.keywords['$draft']);
-  const latest = latestNonDraft ?? regularEmails[regularEmails.length - 1] ?? emails[emails.length - 1];
+  const allRegularEmails = emails.filter((e) => !isProgressDraft(e));
+  // Hide $draft cards while the inline reply composer is open: its autosave
+  // draft (in the Drafts mailbox) would otherwise render as a duplicate card
+  // above the composer. Forwarding does not edit that draft, so keep it visible.
+  const regularEmails = getVisibleThreadEmails(allRegularEmails, {
+    hideDrafts: replyState !== null && replyState.mode !== 'forward',
+  });
+  const latestNonDraft = [...allRegularEmails].reverse().find((e) => !e.keywords['$draft']);
+  const latest = latestNonDraft ?? allRegularEmails[allRegularEmails.length - 1] ?? emails[emails.length - 1];
 
   // Open inline reply when 'r' shortcut is pressed (only once per replyTrigger increment)
   useEffect(() => {
