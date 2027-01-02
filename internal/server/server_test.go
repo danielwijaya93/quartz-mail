@@ -914,6 +914,25 @@ func TestDefaultCSPPinsIndexThemeScript(t *testing.T) {
 		t.Fatalf("script-src %q missing pinned hash %q", scriptSrc, wantHash)
 	}
 
+	// Verify the sandboxed srcdoc iframe height reporter hash is also pinned in
+	// parent defaultCSP (browsers intersect parent CSP with srcdoc meta CSP).
+	sanitizeRaw, err := os.ReadFile(filepath.Join("..", "..", "src", "client", "utils", "sanitize.ts"))
+	if err != nil {
+		t.Fatalf("read sanitize.ts: %v", err)
+	}
+	reporterRe := regexp.MustCompile(`export const HEIGHT_REPORTER_SCRIPT_SHA256 = '([^']+)'`)
+	reporterMatch := reporterRe.FindSubmatch(sanitizeRaw)
+	if reporterMatch == nil {
+		t.Fatal("HEIGHT_REPORTER_SCRIPT_SHA256 not found in src/client/utils/sanitize.ts")
+	}
+	wantReporterHash := "sha256-" + string(reporterMatch[1])
+	if iframeHeightReporterScriptHash != wantReporterHash {
+		t.Fatalf("iframeHeightReporterScriptHash mismatch:\ngot:  %s\nwant: %s", iframeHeightReporterScriptHash, wantReporterHash)
+	}
+	if !strings.Contains(scriptSrc, "'"+wantReporterHash+"'") {
+		t.Fatalf("script-src %q missing iframe height reporter hash %q", scriptSrc, wantReporterHash)
+	}
+
 	injected := string(injectBasePath(rawHTML, "/mail"))
 	if !strings.Contains(injected, `<meta name="qm-base-path" content="/mail" />`) {
 		t.Fatalf("expected injected qm-base-path meta tag, got: %s", injected)

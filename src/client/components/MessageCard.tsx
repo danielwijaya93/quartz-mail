@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronUp,
@@ -174,7 +174,9 @@ export const MessageCard = memo(function MessageCard({
 
   // Auto-resize & code-block copy handler from our hash-pinned iframe script.
   // Dispatched via a single module-level listener + WeakMap<Window, Handler>.
-  useEffect(() => {
+  // useLayoutEffect registers synchronously on commit so an early srcdoc postMessage
+  // cannot fire before the handler is attached.
+  useLayoutEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win || !expanded || !preparedHtml) return;
 
