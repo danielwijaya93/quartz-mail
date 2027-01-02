@@ -312,17 +312,33 @@ func (m *WebPushManager) save() error {
 }
 
 func (m *WebPushManager) pruneSubscription(endpoint string) {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	m.mu.Lock()
 	_, ok := m.subscriptions[endpoint]
-	if ok {
-		delete(m.subscriptions, endpoint)
+	if !ok {
+		m.mu.Unlock()
+		return
 	}
+	disk, err := m.snapshotDiskStateLocked()
 	m.mu.Unlock()
-	if ok {
-		if err := m.save(); err != nil {
-			log.Printf("webpush: save after prune failed: %v", err)
+	if err == nil {
+		filtered := disk.Subscriptions[:0]
+		for _, s := range disk.Subscriptions {
+			if s.Endpoint != endpoint {
+				filtered = append(filtered, s)
+			}
 		}
+		disk.Subscriptions = filtered
+		if saveErr := m.writeDiskState(disk); saveErr != nil {
+			log.Printf("webpush: save after prune failed: %v", saveErr)
+		}
+	} else {
+		log.Printf("webpush: snapshot after prune failed: %v", err)
 	}
+	m.mu.Lock()
+	delete(m.subscriptions, endpoint)
+	m.mu.Unlock()
 }
 
 // PublicKey returns the base64url-encoded uncompressed VAPID P-256 public key.
