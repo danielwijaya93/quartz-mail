@@ -13,7 +13,7 @@ const TailnetUserHeader = "tailscale-user-login"
 
 // AppVersion is the fallback version string, overridable at build time via:
 // -ldflags "-X github.com/danielwijaya93/quartz-mail/internal/server.AppVersion=..."
-var AppVersion = "1.3.0"
+var AppVersion = "1.3.1"
 
 type ContactAlias struct {
 	Shorthand string `json:"shorthand"`
