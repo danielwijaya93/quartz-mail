@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,14 +21,17 @@ const (
 	MaxAPIRequestBytes   = 10 * 1024 * 1024
 	DefaultMaxUploadSize = 50 * 1024 * 1024
 	SessionCacheTTL      = 5 * time.Minute
+	maxIdleConns         = 64
+	maxIdleConnsPerHost  = 32
+	idleConnTimeout      = 90 * time.Second
+	maxDrainBytes        = 4096
 )
 
 var (
-	safeIDRe           = regexp.MustCompile(`^[A-Za-z0-9._:@-]+$`)
-	rfc6570QueryRe     = regexp.MustCompile(`\{\?([^}]+)\}`)
-	rfc6570SimpleRe    = regexp.MustCompile(`\{([^}]+)\}`)
-	errPayloadTooLarge = errors.New("request body exceeds max size")
-	errUploadTooLarge  = errors.New("upload exceeds max size")
+	safeIDRe          = regexp.MustCompile(`^[A-Za-z0-9._:@-]+$`)
+	rfc6570QueryRe    = regexp.MustCompile(`\{\?([^}]+)\}`)
+	rfc6570SimpleRe   = regexp.MustCompile(`\{([^}]+)\}`)
+	errUploadTooLarge = errors.New("upload exceeds max size")
 )
 
 type JmapSession struct {
@@ -78,9 +80,15 @@ func newJmapProxy(cfg ServerConfig) *jmapProxy {
 		return http.ErrUseLastResponse
 	}
 	apiTransport := http.DefaultTransport.(*http.Transport).Clone()
+	apiTransport.MaxIdleConns = maxIdleConns
+	apiTransport.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	apiTransport.IdleConnTimeout = idleConnTimeout
 	apiTransport.ResponseHeaderTimeout = 30 * time.Second
 
 	sseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	sseTransport.MaxIdleConns = maxIdleConns
+	sseTransport.MaxIdleConnsPerHost = maxIdleConnsPerHost
+	sseTransport.IdleConnTimeout = idleConnTimeout
 	sseTransport.ResponseHeaderTimeout = 0
 
 	return &jmapProxy{
@@ -201,22 +209,10 @@ func GetSafeContentDisposition(mimeType, filename string, forceDownload bool) st
 	return fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, mode, safeName, encoded)
 }
 
-func readBoundedBody(r io.Reader, contentLength int64, maxBytes int64) ([]byte, error) {
-	if contentLength > maxBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", errPayloadTooLarge, maxBytes)
+func drainBody(r io.Reader) {
+	if r != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
 	}
-	if r == nil {
-		return nil, nil
-	}
-	lr := io.LimitReader(r, maxBytes+1)
-	data, err := io.ReadAll(lr)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", errPayloadTooLarge, maxBytes)
-	}
-	return data, nil
 }
 
 type limitedUploadReader struct {
@@ -263,14 +259,17 @@ func (p *jmapProxy) invalidateSessionOnError(status int) {
 	}
 }
 
-func (p *jmapProxy) fetchWithManualRedirects(
+// fetchWithManualRedirects executes an HTTP request following up to MaxRedirects
+// redirects while rewriting every Location target onto internalBase.
+func fetchWithManualRedirects(
 	ctx context.Context,
 	client *http.Client,
 	method string,
 	urlStr string,
+	internalBase string,
 	headers http.Header,
 ) (*http.Response, error) {
-	currentURL := RewriteUpstreamToInternal(urlStr, p.cfg.StalwartInternalURL)
+	currentURL := RewriteUpstreamToInternal(urlStr, internalBase)
 	for i := 0; i <= MaxRedirects; i++ {
 		req, err := http.NewRequestWithContext(ctx, method, currentURL, nil)
 		if err != nil {
@@ -288,7 +287,7 @@ func (p *jmapProxy) fetchWithManualRedirects(
 			if loc == "" {
 				return res, nil
 			}
-			_, _ = io.Copy(io.Discard, res.Body)
+			drainBody(res.Body)
 			_ = res.Body.Close()
 
 			base, parseErr := url.Parse(currentURL)
@@ -299,7 +298,7 @@ func (p *jmapProxy) fetchWithManualRedirects(
 			if refErr != nil {
 				return nil, refErr
 			}
-			currentURL = RewriteUpstreamToInternal(base.ResolveReference(ref).String(), p.cfg.StalwartInternalURL)
+			currentURL = RewriteUpstreamToInternal(base.ResolveReference(ref).String(), internalBase)
 			continue
 		}
 		return res, nil
@@ -340,9 +339,12 @@ func (p *jmapProxy) getUpstreamSession(ctx context.Context, forceRefresh bool) (
 			"Authorization": {p.authHeader},
 			"Accept":        {"application/json"},
 		}
-		res, err := p.fetchWithManualRedirects(discCtx, p.client, http.MethodGet, p.cfg.StalwartInternalURL+"/.well-known/jmap", headers)
+		res, err := fetchWithManualRedirects(discCtx, p.client, http.MethodGet, p.cfg.StalwartInternalURL+"/.well-known/jmap", p.cfg.StalwartInternalURL, headers)
 		if err == nil {
-			defer res.Body.Close()
+			defer func() {
+				drainBody(res.Body)
+				_ = res.Body.Close()
+			}()
 			if res.StatusCode < 200 || res.StatusCode >= 300 {
 				p.invalidateSessionOnError(res.StatusCode)
 				snippet, _ := io.ReadAll(io.LimitReader(res.Body, 200))
@@ -413,13 +415,8 @@ func (p *jmapProxy) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *jmapProxy) handleJmapAPI(w http.ResponseWriter, r *http.Request) {
-	body, err := readBoundedBody(r.Body, r.ContentLength, MaxAPIRequestBytes)
-	if err != nil {
-		if errors.Is(err, errPayloadTooLarge) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusBadGateway, err.Error())
+	if r.ContentLength > MaxAPIRequestBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds max size (%d bytes)", MaxAPIRequestBytes))
 		return
 	}
 
@@ -429,17 +426,28 @@ func (p *jmapProxy) handleJmapAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, session.apiURLInternal, bytes.NewReader(body))
+	var body io.Reader = http.NoBody
+	if r.Body != nil && r.ContentLength != 0 {
+		body = http.MaxBytesReader(w, r.Body, MaxAPIRequestBytes)
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, session.apiURLInternal, body)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	req.ContentLength = r.ContentLength
 	req.Header.Set("Authorization", p.authHeader)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	res, err := p.client.Do(req)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body exceeds max size (%d bytes)", maxBytesErr.Limit))
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -559,7 +567,7 @@ func (p *jmapProxy) handleJmapDownload(w http.ResponseWriter, r *http.Request) {
 	headers := http.Header{
 		"Authorization": {p.authHeader},
 	}
-	res, err := p.fetchWithManualRedirects(r.Context(), p.client, http.MethodGet, expanded, headers)
+	res, err := fetchWithManualRedirects(r.Context(), p.client, http.MethodGet, expanded, p.cfg.StalwartInternalURL, headers)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -567,6 +575,7 @@ func (p *jmapProxy) handleJmapDownload(w http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		drainBody(res.Body)
 		p.invalidateSessionOnError(res.StatusCode)
 		writeJSONError(w, res.StatusCode, fmt.Sprintf("Download failed (%d)", res.StatusCode))
 		return
@@ -640,6 +649,7 @@ func (p *jmapProxy) handleJmapEvents(w http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		drainBody(res.Body)
 		p.invalidateSessionOnError(res.StatusCode)
 		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("SSE upstream error (%d)", res.StatusCode))
 		return

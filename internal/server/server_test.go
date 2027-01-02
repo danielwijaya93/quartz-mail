@@ -436,12 +436,38 @@ func TestProxyHTTPValidationAndAPISizeLimit(t *testing.T) {
 	}
 
 	// 5. MaxAPIRequestBytes (413) on /api/jmap/api via streamed body (unknown Content-Length)
+	streamUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/jmap":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"capabilities":    map[string]any{},
+				"accounts":        map[string]any{},
+				"primaryAccounts": map[string]string{},
+				"username":        "user@example.com",
+				"apiUrl":          "http://127.0.0.1:8080/jmap/api",
+				"state":           "s1",
+			})
+		case "/jmap/api":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"methodResponses":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer streamUpstream.Close()
+
+	streamSrv := New(testConfig(t, func(c *ServerConfig) {
+		c.AllowedTailnetUsers = nil
+		c.StalwartInternalURL = streamUpstream.URL
+	}))
 	oversized := bytes.NewReader(bytes.Repeat([]byte("a"), MaxAPIRequestBytes+1))
 	bigStreamAPI := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mail/api/jmap/api", oversized)
 	bigStreamAPI.Header.Set("Content-Type", "application/json")
 	bigStreamAPI.ContentLength = -1
 	bigStreamAPIRec := httptest.NewRecorder()
-	srv.ServeHTTP(bigStreamAPIRec, bigStreamAPI)
+	streamSrv.ServeHTTP(bigStreamAPIRec, bigStreamAPI)
 	if bigStreamAPIRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized streamed body on /api/jmap/api, got %d: %s", bigStreamAPIRec.Code, bigStreamAPIRec.Body.String())
 	}

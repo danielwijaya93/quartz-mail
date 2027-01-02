@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -199,6 +200,123 @@ func injectBasePath(rawHTML []byte, basePath string) []byte {
 	return []byte(snippet + s)
 }
 
+type precomputedAsset struct {
+	name          string
+	data          []byte
+	contentType   string
+	contentLength string
+	cacheCtrl     string
+	etag          string
+	modTime       time.Time
+}
+
+func newPrecomputedAsset(name string, data []byte, cacheCtrl string, modTime time.Time) *precomputedAsset {
+	ext := strings.ToLower(filepath.Ext(name))
+	ct := MIMEByExt[ext]
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	sum := sha256.Sum256(data)
+	return &precomputedAsset{
+		name:          name,
+		data:          data,
+		contentType:   ct,
+		contentLength: strconv.Itoa(len(data)),
+		cacheCtrl:     cacheCtrl,
+		etag:          fmt.Sprintf(`"%x"`, sum[:8]),
+		modTime:       modTime,
+	}
+}
+
+// etagMatches implements RFC 9110 weak comparison for If-None-Match without allocating.
+func etagMatches(header, target string) bool {
+	s := header
+	for {
+		var token string
+		if idx := strings.IndexByte(s, ','); idx >= 0 {
+			token = s[:idx]
+			s = s[idx+1:]
+		} else {
+			token = s
+			s = ""
+		}
+		token = strings.TrimSpace(token)
+		if token == "*" {
+			return true
+		}
+		token = strings.TrimPrefix(token, "W/")
+		if token == target {
+			return true
+		}
+		if s == "" {
+			break
+		}
+	}
+	return false
+}
+
+func (a *precomputedAsset) serve(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", a.cacheCtrl)
+	h.Set("ETag", a.etag)
+
+	inm := r.Header.Get("If-None-Match")
+	if inm != "" && etagMatches(inm, a.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if r.Header.Get("Range") == "" && (inm != "" || r.Header.Get("If-Modified-Since") == "") {
+		h.Set("Content-Type", a.contentType)
+		h.Set("Content-Length", a.contentLength)
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(a.data)
+		}
+		return
+	}
+
+	h.Set("Content-Type", a.contentType)
+	http.ServeContent(w, r, a.name, a.modTime, bytes.NewReader(a.data))
+}
+
+func precomputeEmbeddedAssets(embedded fs.FS, basePath string) map[string]*precomputedAsset {
+	if embedded == nil {
+		return nil
+	}
+	assets := make(map[string]*precomputedAsset)
+	_ = fs.WalkDir(embedded, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		f, openErr := embedded.Open(path)
+		if openErr != nil {
+			return nil
+		}
+		defer f.Close()
+
+		info, statErr := f.Stat()
+		if statErr != nil || info.IsDir() {
+			return nil
+		}
+		data, readErr := io.ReadAll(f)
+		if readErr != nil {
+			return nil
+		}
+
+		cacheCtrl := "no-cache"
+		if strings.HasPrefix(path, "assets/") {
+			cacheCtrl = "public, max-age=31536000, immutable"
+		}
+		if path == "index.html" {
+			data = injectBasePath(data, basePath)
+		}
+		assets[path] = newPrecomputedAsset(path, data, cacheCtrl, info.ModTime())
+		return nil
+	})
+	return assets
+}
+
 func serveStaticBytes(w http.ResponseWriter, r *http.Request, name string, modTime time.Time, data []byte, cacheCtrl string) {
 	ext := strings.ToLower(filepath.Ext(name))
 	ct := MIMEByExt[ext]
@@ -217,6 +335,8 @@ func serveStaticBytes(w http.ResponseWriter, r *http.Request, name string, modTi
 func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handler {
 	cleanRoot := filepath.Clean(clientDistDir)
 	indexPath := filepath.Join(cleanRoot, "index.html")
+	embeddedAssets := precomputeEmbeddedAssets(embedded, basePath)
+	indexAsset := embeddedAssets["index.html"]
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -230,13 +350,15 @@ func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handl
 		}
 		cleanRel := strings.TrimLeft(relPath, "/")
 
-		if embedded != nil {
+		if len(embeddedAssets) > 0 {
 			if cleanRel != "" && !strings.Contains(cleanRel, "..") {
-				if serveEmbeddedFile(w, r, embedded, cleanRel, basePath) {
+				if asset, ok := embeddedAssets[cleanRel]; ok {
+					asset.serve(w, r)
 					return
 				}
 			}
-			if serveEmbeddedFile(w, r, embedded, "index.html", basePath) {
+			if indexAsset != nil {
+				indexAsset.serve(w, r)
 				return
 			}
 		}
@@ -275,31 +397,4 @@ func newStaticHandler(basePath, clientDistDir string, embedded fs.FS) http.Handl
 			_, _ = io.WriteString(w, "Quartz Mail frontend not built yet. Run `npm run build` or `npm run dev`.")
 		}
 	})
-}
-
-func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name, basePath string) bool {
-	f, err := fsys.Open(name)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		return false
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return false
-	}
-
-	cacheCtrl := "no-cache"
-	if strings.HasPrefix(name, "assets/") {
-		cacheCtrl = "public, max-age=31536000, immutable"
-	}
-	if name == "index.html" {
-		data = injectBasePath(data, basePath)
-	}
-	serveStaticBytes(w, r, name, info.ModTime(), data, cacheCtrl)
-	return true
 }
