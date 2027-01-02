@@ -1,4 +1,4 @@
-import { memo, useCallback } from 'react';
+import { memo, useCallback, useRef } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -65,6 +65,7 @@ const ThreadRow = memo(function ThreadRow({
   return (
     <div
       role="row"
+      style={{ contentVisibility: 'auto', containIntrinsicSize: '40px' }}
       onClick={() => onFocusAndOpen(idx, thread.threadId)}
       className={`group cursor-pointer transition-colors ${rowBg} hover:bg-[var(--surface-hover)] ${
         isFocused ? 'ring-1 ring-inset ring-[var(--accent)]/50' : ''
@@ -370,15 +371,18 @@ export function ThreadList({
     }
   };
 
-  const toggleOne = useCallback(
-    (id: string) => {
-      const next = new Set(selectedIds);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      onSelectChange(next);
-    },
-    [onSelectChange, selectedIds],
-  );
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const onSelectChangeRef = useRef(onSelectChange);
+  onSelectChangeRef.current = onSelectChange;
+
+  const toggleOne = useCallback((id: string) => {
+    const next = new Set(selectedIdsRef.current);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    selectedIdsRef.current = next;
+    onSelectChangeRef.current(next);
+  }, []);
 
   const handleFocusAndOpen = useCallback(
     (idx: number, threadId: string) => {

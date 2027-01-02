@@ -15,6 +15,9 @@ import {
   fetchEmailBodies,
   fetchSidebarCounts,
   fetchThreadList,
+  fetchThreadListDelta,
+  mergeConversationEmails,
+  type CacheStore,
   type LightweightMember,
   type ThreadListFilter,
 } from '../jmap/queries.js';
@@ -36,9 +39,94 @@ export interface ToastState {
   };
 }
 
-const BODY_CACHE_MAX = 100;
+export const BODY_CACHE_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB
 const MEMBER_CACHE_MAX = 1000;
 const PAGE_SIZE = 50;
+
+export function estimateBodyValuesBytes(bodyValues: EmailFull['bodyValues']): number {
+  if (!bodyValues) return 0;
+  let bytes = 0;
+  for (const part of Object.values(bodyValues)) {
+    bytes += (part?.value?.length ?? 0) * 2;
+  }
+  return bytes;
+}
+
+/**
+ * Map-backed LRU cache bounded by approximate byte size instead of entry count.
+ * Re-inserts on get() so MRU entries stay at the tail and LRU entries are evicted from the head.
+ */
+export class ByteBudgetLruCache<K, V> implements CacheStore<K, V> {
+  private readonly map = new Map<K, { value: V; bytes: number }>();
+  private currentBytes = 0;
+
+  constructor(
+    private readonly maxBytes: number,
+    private readonly sizeOf: (value: V) => number,
+  ) {
+    if (maxBytes < 1) {
+      throw new RangeError('ByteBudgetLruCache maxBytes must be >= 1');
+    }
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get usedBytes(): number {
+    return this.currentBytes;
+  }
+
+  has(key: K): boolean {
+    return this.map.has(key);
+  }
+
+  get(key: K): V | undefined {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: K, value: V): this {
+    const bytes = Math.max(0, this.sizeOf(value));
+    const existing = this.map.get(key);
+    if (existing) {
+      this.currentBytes -= existing.bytes;
+      this.map.delete(key);
+    }
+
+    // Do not retain a single entry larger than the entire cache budget
+    if (bytes > this.maxBytes) {
+      return this;
+    }
+
+    while (this.currentBytes + bytes > this.maxBytes && this.map.size > 0) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      if (oldest) this.currentBytes -= oldest.bytes;
+      this.map.delete(oldestKey);
+    }
+
+    this.map.set(key, { value, bytes });
+    this.currentBytes += bytes;
+    return this;
+  }
+
+  delete(key: K): boolean {
+    const entry = this.map.get(key);
+    if (!entry) return false;
+    this.currentBytes -= entry.bytes;
+    return this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.currentBytes = 0;
+  }
+}
 
 export function useMailApp() {
   const [loading, setLoading] = useState(true);
@@ -83,7 +171,9 @@ export function useMailApp() {
   const [draftsCount, setDraftsCount] = useState(0);
 
   const memberCacheRef = useRef<LruCache<string, LightweightMember>>(new LruCache(MEMBER_CACHE_MAX));
-  const bodyCacheRef = useRef<LruCache<string, EmailFull['bodyValues']>>(new LruCache(BODY_CACHE_MAX));
+  const bodyCacheRef = useRef<ByteBudgetLruCache<string, EmailFull['bodyValues']>>(
+    new ByteBudgetLruCache(BODY_CACHE_MAX_BYTES, estimateBodyValuesBytes),
+  );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // JMAP state tokens for true delta sync
@@ -110,6 +200,10 @@ export function useMailApp() {
   clientRef.current = client;
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
+  const threadsTotalRef = useRef(threadsTotal);
+  threadsTotalRef.current = threadsTotal;
   const conversationRef = useRef(conversation);
   conversationRef.current = conversation;
   const expandedEmailIdsRef = useRef(expandedEmailIds);
@@ -428,7 +522,10 @@ export function useMailApp() {
           bodyCacheRef.current.set(id, bv);
         }
         setConversation((prev) =>
-          prev.map((e) => (bodyCacheRef.current.has(e.id) ? { ...e, bodyValues: bodyCacheRef.current.get(e.id) } : e)),
+          prev.map((e) => {
+            const bv = bodyCacheRef.current.get(e.id) ?? fetched.get(e.id);
+            return bv ? { ...e, bodyValues: bv } : e;
+          }),
         );
       } finally {
         setLoadingBodyIds(new Set());
@@ -576,17 +673,13 @@ export function useMailApp() {
     let forceFullResync = false;
 
     const syncOpenConversation = async (openThreadId: string) => {
-      const prevIds = new Set(conversationRef.current.map((e) => e.id));
-      const prevExpanded = new Set(expandedEmailIdsRef.current);
+      const prevEmails = conversationRef.current;
+      const prevIds = new Set(prevEmails.map((e) => e.id));
+      const prevExpanded = expandedEmailIdsRef.current;
       const { emails } = await fetchConversation(client, openThreadId, bodyCacheRef.current, prevExpanded);
       if (activeThreadIdRef.current !== openThreadId) return;
 
       const newlyArrived = emails.filter((e) => !prevIds.has(e.id));
-      const nextExpanded = new Set(prevExpanded);
-      for (const email of newlyArrived) {
-        nextExpanded.add(email.id);
-      }
-
       const unreadNewIds =
         document.visibilityState === 'visible'
           ? newlyArrived.filter((e) => !e.keywords['$seen'] && !isProgressDraft(e)).map((e) => e.id)
@@ -600,15 +693,92 @@ export function useMailApp() {
           if (cached) cached.keywords = { ...cached.keywords, $seen: true };
         }
         const unreadSet = new Set(unreadNewIds);
-        setConversation(
-          emails.map((e) => (unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e)),
+        const marked = emails.map((e) =>
+          unreadSet.has(e.id) ? { ...e, keywords: { ...e.keywords, $seen: true } } : e,
         );
+        setConversation((prev) => mergeConversationEmails(prev, marked));
         setThreads((prev) => prev.map((t) => (t.threadId === openThreadId ? { ...t, isUnread: false } : t)));
         client.updateEmails(patch).catch(() => {});
       } else {
-        setConversation(emails);
+        setConversation((prev) => mergeConversationEmails(prev, emails));
       }
-      setExpandedEmailIds(nextExpanded);
+
+      if (newlyArrived.length > 0) {
+        setExpandedEmailIds((prev) => {
+          const next = new Set(prev);
+          for (const email of newlyArrived) {
+            next.add(email.id);
+          }
+          return next;
+        });
+      }
+    };
+
+    const isMembershipEqual = (prevIds: string[], serverIds: string[] | null): boolean => {
+      if (!serverIds) return false;
+      if (prevIds.length !== serverIds.length) return false;
+      for (let i = 0; i < prevIds.length; i++) {
+        if (prevIds[i] !== serverIds[i]) return false;
+      }
+      return true;
+    };
+
+    const syncListWithDelta = async (
+      mbs: Mailbox[],
+      delta: { created: string[]; updated: string[]; destroyed: string[] },
+    ) => {
+      const target = navRef.current;
+      const unread = onlyUnreadRef.current;
+      const att = onlyAttachmentsRef.current;
+      const search = searchQueryRef.current;
+      if (!target && !search.trim()) return;
+
+      const currentQueryState = queryStateRef.current;
+      const currentThreads = threadsRef.current;
+      if (!currentQueryState || currentThreads.length === 0) {
+        await loadThreads(client, target, mbs, unread, att, true, search);
+        return;
+      }
+
+      const seq = ++loadThreadsSeqRef.current;
+      loadThreadsAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadThreadsAbortRef.current = controller;
+
+      try {
+        const windowSize = Math.max(PAGE_SIZE, currentThreads.length);
+        const res = await fetchThreadListDelta(
+          client,
+          buildFilter(target, unread, att, search),
+          mbs,
+          memberCacheRef.current,
+          currentThreads,
+          threadsTotalRef.current,
+          currentQueryState,
+          delta,
+          windowSize,
+          controller.signal,
+        );
+        if (seq !== loadThreadsSeqRef.current) return;
+
+        if (res.cannotCalculateChanges) {
+          await loadThreads(client, target, mbs, unread, att, true, search);
+          return;
+        }
+
+        queryStateRef.current = res.queryState;
+        if (res.changed) {
+          setThreads(res.threads);
+          setThreadsTotal(res.total);
+          const inboxId = mbs.find((m) => m.role === 'inbox')?.id;
+          if (target?.kind === 'mailbox' && target.mailboxId === inboxId && !unread && !att && !search.trim()) {
+            setInboxThreadsSnapshot(res.threads);
+          }
+        }
+      } catch (err) {
+        if (isAbortError(err) || seq !== loadThreadsSeqRef.current) return;
+        await loadThreads(client, target, mbs, unread, att, true, search);
+      }
     };
 
     const flushSync = async () => {
@@ -648,13 +818,27 @@ export function useMailApp() {
             return;
           }
 
-          let shouldReloadList = true;
-          let shouldReloadConversation = Boolean(activeThreadIdRef.current);
+          const tasks: Promise<unknown>[] = [refreshSidebarCounts(client, mbs)];
+          const openThreadId = activeThreadIdRef.current;
 
           if (!fullResync && emailStateRef.current) {
             const delta = await client.fetchEmailChanges(emailStateRef.current);
             if (delta.cannotCalculateChanges || delta.hasMoreChanges) {
               memberCacheRef.current.clear();
+              tasks.push(
+                loadThreads(
+                  client,
+                  navRef.current,
+                  mbs,
+                  onlyUnreadRef.current,
+                  onlyAttachmentsRef.current,
+                  true,
+                  searchQueryRef.current,
+                ),
+              );
+              if (openThreadId) {
+                tasks.push(syncOpenConversation(openThreadId));
+              }
             } else {
               emailStateRef.current = delta.newState;
               for (const id of delta.updated) {
@@ -666,36 +850,51 @@ export function useMailApp() {
               }
               const anyChange =
                 delta.created.length > 0 || delta.updated.length > 0 || delta.destroyed.length > 0;
-              shouldReloadList = anyChange;
+              if (anyChange) {
+                tasks.push(syncListWithDelta(mbs, delta));
+              }
 
-              if (activeThreadIdRef.current) {
-                const openIds = new Set(conversationRef.current.map((e) => e.id));
-                const touchedOpen =
-                  delta.created.length > 0 ||
+              if (openThreadId) {
+                const prevIds = conversationRef.current.map((e) => e.id);
+                const openIds = new Set(prevIds);
+                const directTouch =
                   delta.updated.some((id) => openIds.has(id)) ||
                   delta.destroyed.some((id) => openIds.has(id));
-                shouldReloadConversation = touchedOpen;
+                if (directTouch) {
+                  tasks.push(syncOpenConversation(openThreadId));
+                } else if (delta.created.length > 0) {
+                  // Only reload the full conversation if Thread/get shows membership changed
+                  tasks.push(
+                    (async () => {
+                      const serverEmailIds = await client.fetchThreadEmailIds(openThreadId);
+                      if (activeThreadIdRef.current !== openThreadId) return;
+                      if (!isMembershipEqual(prevIds, serverEmailIds)) {
+                        await syncOpenConversation(openThreadId);
+                      }
+                    })(),
+                  );
+                }
               }
             }
           } else {
             memberCacheRef.current.clear();
+            tasks.push(
+              loadThreads(
+                client,
+                navRef.current,
+                mbs,
+                onlyUnreadRef.current,
+                onlyAttachmentsRef.current,
+                true,
+                searchQueryRef.current,
+              ),
+            );
+            if (openThreadId) {
+              tasks.push(syncOpenConversation(openThreadId));
+            }
           }
 
-          if (shouldReloadList) {
-            await loadThreads(
-              client,
-              navRef.current,
-              mbs,
-              onlyUnreadRef.current,
-              onlyAttachmentsRef.current,
-              true,
-              searchQueryRef.current,
-            );
-          }
-          if (shouldReloadConversation && activeThreadIdRef.current) {
-            await syncOpenConversation(activeThreadIdRef.current);
-          }
-          await refreshSidebarCounts(client, mbs);
+          await Promise.all(tasks);
         } else if (hasMailboxEvent) {
           await refreshSidebarCounts(client, mbs);
         }
@@ -725,7 +924,7 @@ export function useMailApp() {
       if (debounceTimer) clearTimeout(debounceTimer);
       stream.stop();
     };
-  }, [client, loadThreads, refreshMailboxes, refreshSidebarCounts]);
+  }, [buildFilter, client, loadThreads, refreshMailboxes, refreshSidebarCounts]);
 
   // Reload list when nav or filter pills or search change
   const navigateTo = useCallback(
@@ -789,7 +988,7 @@ export function useMailApp() {
         bodyCacheRef.current,
         expandedEmailIdsRef.current,
       );
-      setConversation(emails);
+      setConversation((prev) => mergeConversationEmails(prev, emails));
     }
   }, [client, loadThreads, refreshMailboxes, refreshSidebarCounts]);
 
@@ -835,7 +1034,8 @@ export function useMailApp() {
   const mutateThreadsRead = useCallback(
     async (threadIds: string[], markRead: boolean) => {
       if (!client || threadIds.length === 0) return;
-      const targets = threads.filter((t) => threadIds.includes(t.threadId));
+      const idSet = new Set(threadIds);
+      const targets = threads.filter((t) => idSet.has(t.threadId));
       const patch: Record<string, Record<string, unknown>> = {};
       for (const t of targets) {
         for (const eid of t.emailIds) {
@@ -845,7 +1045,7 @@ export function useMailApp() {
         }
       }
       setThreads((prev) =>
-        prev.map((t) => (threadIds.includes(t.threadId) ? { ...t, isUnread: !markRead } : t)),
+        prev.map((t) => (idSet.has(t.threadId) ? { ...t, isUnread: !markRead } : t)),
       );
       try {
         await client.updateEmails(patch);
@@ -978,7 +1178,8 @@ export function useMailApp() {
         return;
       }
 
-      const targets = threads.filter((t) => threadIds.includes(t.threadId));
+      const idSet = new Set(threadIds);
+      const targets = threads.filter((t) => idSet.has(t.threadId));
       const undoSnapshot = snapshotMailboxes(targets);
       const patch: Record<string, Record<string, unknown>> = {};
       for (const t of targets) {
@@ -993,9 +1194,9 @@ export function useMailApp() {
         }
       }
 
-      setThreads((prev) => prev.filter((t) => !threadIds.includes(t.threadId)));
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.threadId)));
       setSelectedThreadIds(new Set());
-      if (activeThreadId && threadIds.includes(activeThreadId)) setActiveThreadId(null);
+      if (activeThreadId && idSet.has(activeThreadId)) setActiveThreadId(null);
       showToast(
         threadIds.length === 1 ? 'Conversation archived' : `${threadIds.length} conversations archived`,
         Object.keys(undoSnapshot).length > 0
@@ -1035,7 +1236,8 @@ export function useMailApp() {
         return;
       }
 
-      const targets = threads.filter((t) => threadIds.includes(t.threadId));
+      const idSet = new Set(threadIds);
+      const targets = threads.filter((t) => idSet.has(t.threadId));
       const undoSnapshot = snapshotMailboxes(targets);
       const patch: Record<string, Record<string, unknown>> = {};
       for (const t of targets) {
@@ -1044,9 +1246,9 @@ export function useMailApp() {
         }
       }
 
-      setThreads((prev) => prev.filter((t) => !threadIds.includes(t.threadId)));
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.threadId)));
       setSelectedThreadIds(new Set());
-      if (activeThreadId && threadIds.includes(activeThreadId)) setActiveThreadId(null);
+      if (activeThreadId && idSet.has(activeThreadId)) setActiveThreadId(null);
       showToast(
         threadIds.length === 1 ? 'Moved to Inbox' : `${threadIds.length} moved to Inbox`,
         Object.keys(undoSnapshot).length > 0
@@ -1078,18 +1280,19 @@ export function useMailApp() {
   const executePermanentDelete = useCallback(
     async (threadIds: string[]) => {
       if (!client || threadIds.length === 0) return;
-      const targets = threads.filter((t) => threadIds.includes(t.threadId));
+      const idSet = new Set(threadIds);
+      const targets = threads.filter((t) => idSet.has(t.threadId));
       const allEmailIds =
         targets.length > 0
           ? targets.flatMap((t) => t.emailIds)
-          : activeThreadId && threadIds.includes(activeThreadId)
+          : activeThreadId && idSet.has(activeThreadId)
             ? conversation.map((e) => e.id)
             : [];
 
       setPendingPermanentDelete(null);
-      setThreads((prev) => prev.filter((t) => !threadIds.includes(t.threadId)));
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.threadId)));
       setSelectedThreadIds(new Set());
-      if (activeThreadId && threadIds.includes(activeThreadId)) setActiveThreadId(null);
+      if (activeThreadId && idSet.has(activeThreadId)) setActiveThreadId(null);
 
       try {
         if (allEmailIds.length > 0) {
@@ -1117,18 +1320,19 @@ export function useMailApp() {
         return;
       }
 
-      const targets = threads.filter((t) => threadIds.includes(t.threadId));
+      const idSet = new Set(threadIds);
+      const targets = threads.filter((t) => idSet.has(t.threadId));
       const undoSnapshot = snapshotMailboxes(targets);
       const allEmailIds =
         targets.length > 0
           ? targets.flatMap((t) => t.emailIds)
-          : activeThreadId && threadIds.includes(activeThreadId)
+          : activeThreadId && idSet.has(activeThreadId)
             ? conversation.map((e) => e.id)
             : [];
 
-      setThreads((prev) => prev.filter((t) => !threadIds.includes(t.threadId)));
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.threadId)));
       setSelectedThreadIds(new Set());
-      if (activeThreadId && threadIds.includes(activeThreadId)) setActiveThreadId(null);
+      if (activeThreadId && idSet.has(activeThreadId)) setActiveThreadId(null);
 
       try {
         if (allEmailIds.length > 0) {
@@ -1202,11 +1406,13 @@ export function useMailApp() {
     async (payload: ComposePayload): Promise<string> => {
       if (!client || !config) throw new Error('Not connected');
       const draftId = await saveDraft(client, mailboxes, identities, config.accountEmail, payload);
-      refreshMailboxesIfSseDisconnected(client).catch(() => {});
-      refreshSidebarCounts(client, mailboxes).catch(() => {});
+      if (sseStatusRef.current !== 'connected') {
+        refreshMailboxes(client).catch(() => {});
+        refreshSidebarCounts(client, mailboxes).catch(() => {});
+      }
       return draftId;
     },
-    [client, config, identities, mailboxes, refreshMailboxesIfSseDisconnected, refreshSidebarCounts],
+    [client, config, identities, mailboxes, refreshMailboxes, refreshSidebarCounts],
   );
 
   const handleDiscardDraft = useCallback(
@@ -1220,67 +1426,146 @@ export function useMailApp() {
     [client, mailboxes, refreshMailboxesIfSseDisconnected, refreshSidebarCounts],
   );
 
-  return {
-    loading,
-    error,
-    retryBootstrap,
-    config,
-    client,
-    mailboxes,
-    identities,
-    nav,
-    searchQuery,
-    runSearch,
-    onlyUnread,
-    onlyAttachments,
-    threads,
-    inboxThreads: inboxThreadsSnapshot,
-    threadsTotal,
-    threadsLoading,
-    threadsError,
-    loadMoreError,
-    loadingMore,
-    loadMoreThreads,
-    unreadCountByContact,
-    workflowCountByStatus,
-    draftsCount,
-    selectedThreadIds,
-    setSelectedThreadIds,
-    focusedIndex,
-    setFocusedIndex,
-    activeThreadId,
-    setActiveThreadId,
-    conversation,
-    conversationLoading,
-    conversationError,
-    retryOpenThread,
-    expandedEmailIds,
-    loadingBodyIds,
-    pendingPermanentDelete,
-    confirmPermanentDelete,
-    cancelPermanentDelete,
-    sseStatus,
-    toast,
-    showToast,
-    dismissToast,
-    navigateTo,
-    toggleUnreadFilter,
-    toggleAttachmentsFilter,
-    clearFilters,
-    manualRefresh,
-    openThread,
-    toggleExpandMessage,
-    loadFullMessageBody,
-    expandOrCollapseAll,
-    mutateThreadsRead,
-    toggleStarThread,
-    toggleStarMessage,
-    setThreadWorkflowStatus,
-    archiveThreads,
-    moveThreadsToInbox,
-    trashThreads,
-    handleSendEmail,
-    handleSaveDraft,
-    handleDiscardDraft,
-  };
+  const threadListState = useMemo(
+    () => ({
+      threads,
+      inboxThreads: inboxThreadsSnapshot,
+      threadsTotal,
+      threadsLoading,
+      threadsError,
+      loadMoreError,
+      loadingMore,
+    }),
+    [inboxThreadsSnapshot, loadMoreError, loadingMore, threads, threadsError, threadsLoading, threadsTotal],
+  );
+
+  const conversationState = useMemo(
+    () => ({
+      activeThreadId,
+      conversation,
+      conversationLoading,
+      conversationError,
+      expandedEmailIds,
+      loadingBodyIds,
+    }),
+    [activeThreadId, conversation, conversationError, conversationLoading, expandedEmailIds, loadingBodyIds],
+  );
+
+  const sidebarState = useMemo(
+    () => ({
+      unreadCountByContact,
+      workflowCountByStatus,
+      draftsCount,
+    }),
+    [draftsCount, unreadCountByContact, workflowCountByStatus],
+  );
+
+  const actions = useMemo(
+    () => ({
+      retryBootstrap,
+      runSearch,
+      loadMoreThreads,
+      setSelectedThreadIds,
+      setFocusedIndex,
+      setActiveThreadId,
+      retryOpenThread,
+      confirmPermanentDelete,
+      cancelPermanentDelete,
+      showToast,
+      dismissToast,
+      navigateTo,
+      toggleUnreadFilter,
+      toggleAttachmentsFilter,
+      clearFilters,
+      manualRefresh,
+      openThread,
+      toggleExpandMessage,
+      loadFullMessageBody,
+      expandOrCollapseAll,
+      mutateThreadsRead,
+      toggleStarThread,
+      toggleStarMessage,
+      setThreadWorkflowStatus,
+      archiveThreads,
+      moveThreadsToInbox,
+      trashThreads,
+      handleSendEmail,
+      handleSaveDraft,
+      handleDiscardDraft,
+    }),
+    [
+      archiveThreads,
+      cancelPermanentDelete,
+      clearFilters,
+      confirmPermanentDelete,
+      dismissToast,
+      expandOrCollapseAll,
+      handleDiscardDraft,
+      handleSaveDraft,
+      handleSendEmail,
+      loadFullMessageBody,
+      loadMoreThreads,
+      manualRefresh,
+      moveThreadsToInbox,
+      mutateThreadsRead,
+      navigateTo,
+      openThread,
+      retryBootstrap,
+      retryOpenThread,
+      runSearch,
+      setThreadWorkflowStatus,
+      showToast,
+      toggleAttachmentsFilter,
+      toggleExpandMessage,
+      toggleStarMessage,
+      toggleStarThread,
+      toggleUnreadFilter,
+      trashThreads,
+    ],
+  );
+
+  return useMemo(
+    () => ({
+      loading,
+      error,
+      config,
+      client,
+      mailboxes,
+      identities,
+      nav,
+      searchQuery,
+      onlyUnread,
+      onlyAttachments,
+      ...threadListState,
+      ...sidebarState,
+      selectedThreadIds,
+      focusedIndex,
+      ...conversationState,
+      pendingPermanentDelete,
+      sseStatus,
+      toast,
+      ...actions,
+    }),
+    [
+      actions,
+      client,
+      config,
+      conversationState,
+      error,
+      focusedIndex,
+      identities,
+      loading,
+      mailboxes,
+      nav,
+      onlyAttachments,
+      onlyUnread,
+      pendingPermanentDelete,
+      searchQuery,
+      selectedThreadIds,
+      sidebarState,
+      sseStatus,
+      threadListState,
+      toast,
+    ],
+  );
 }
