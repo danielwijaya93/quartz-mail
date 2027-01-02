@@ -58,19 +58,35 @@ func TailnetIdentityMiddleware(cfg *ServerConfig, next http.Handler) http.Handle
 }
 
 func IsSameOriginRequest(r *http.Request) bool {
-	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" {
 		return false
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if sfs == "" && origin == "" {
+		// Non-browser CLI clients omit Sec-Fetch-* and Origin; block browser
+		// form/no-cors requests whose Origin/Sec-Fetch-Site headers are absent.
+		sfm := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+		if sfm == "no-cors" || sfm == "navigate" {
+			return false
+		}
+		return true
+	}
+	if origin != "" {
+		// Behind Tailscale Serve / Caddy reverse proxies on loopback, the public
+		// host arrives in X-Forwarded-Host (first entry when multi-valued).
 		host := r.Header.Get("X-Forwarded-Host")
 		if host != "" {
 			if idx := strings.IndexByte(host, ','); idx >= 0 {
 				host = host[:idx]
 			}
 			host = strings.TrimSpace(host)
+			if strings.ContainsAny(host, "/\\@ \t\r\n") {
+				return false
+			}
 		}
 		if host == "" {
-			host = r.Host
+			host = strings.TrimSpace(r.Host)
 		}
 		if host == "" {
 			return false
@@ -78,6 +94,19 @@ func IsSameOriginRequest(r *http.Request) bool {
 		originURL, err := url.Parse(origin)
 		if err != nil || originURL.Host == "" {
 			return false
+		}
+		scheme := strings.ToLower(originURL.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
+			if idx := strings.IndexByte(xfp, ','); idx >= 0 {
+				xfp = xfp[:idx]
+			}
+			xfp = strings.ToLower(strings.TrimSpace(xfp))
+			if xfp != "" && scheme != xfp {
+				return false
+			}
 		}
 		if !strings.EqualFold(originURL.Host, host) {
 			return false

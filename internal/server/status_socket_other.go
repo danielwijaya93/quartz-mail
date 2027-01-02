@@ -2,8 +2,13 @@
 
 package server
 
-import "net"
+import (
+	"net"
+	"runtime"
+)
 
-func checkPeerUID(_ net.Conn, _ int) error {
-	return nil
+const statusSocketHasPeerAuth = false
+
+func checkPeerUID(_ net.Conn, allowedUID int) error {
+	return checkPeerUIDUnsupported(runtime.GOOS, allowedUID)
 }

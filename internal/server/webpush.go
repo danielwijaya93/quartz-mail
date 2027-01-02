@@ -14,11 +14,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -54,14 +57,103 @@ type webPushDiskState struct {
 // WebPushManager manages VAPID keys, browser subscriptions, and RFC 8291
 // aes128gcm encrypted Web Push delivery using pure Go 1.24 stdlib.
 type WebPushManager struct {
-	statePath  string
-	subject    string
-	httpClient *http.Client
+	statePath             string
+	subject               string
+	httpClient            *http.Client
+	allowPrivateEndpoints bool
 
 	mu            sync.Mutex
 	privKey       *ecdsa.PrivateKey
 	pubKeyB64     string
 	subscriptions map[string]PushSubscription
+}
+
+var (
+	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	thisHostPrefix = netip.MustParsePrefix("0.0.0.0/8")
+)
+
+func isBlockedPushIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	return cgnatPrefix.Contains(addr) || thisHostPrefix.Contains(addr)
+}
+
+func validatePushEndpoint(raw string, allowPrivate bool) error {
+	if !strings.HasPrefix(raw, "https://") {
+		return fmt.Errorf("push endpoint must use https://")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("invalid push endpoint URL")
+	}
+	if allowPrivate {
+		return nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("disallowed push endpoint host")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedPushIP(addr) {
+			return fmt.Errorf("disallowed push endpoint IP address")
+		}
+	}
+	return nil
+}
+
+func newPushHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("push endpoint host resolved to no addresses")
+		}
+		allowed := make([]netip.Addr, 0, len(addrs))
+		for _, addr := range addrs {
+			if isBlockedPushIP(addr) {
+				return nil, fmt.Errorf("push endpoint resolved to disallowed IP address")
+			}
+			allowed = append(allowed, addr)
+		}
+		var lastErr error
+		for _, addr := range allowed {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func resolveWebPushStatePath() string {
@@ -98,7 +190,7 @@ func NewWebPushManager(accountEmail, statePath string) (*WebPushManager, error) 
 	m := &WebPushManager{
 		statePath:     statePath,
 		subject:       subj,
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		httpClient:    newPushHTTPClient(),
 		subscriptions: make(map[string]PushSubscription),
 	}
 	if err := m.loadOrInit(); err != nil {
@@ -109,20 +201,30 @@ func NewWebPushManager(accountEmail, statePath string) (*WebPushManager, error) 
 
 func (m *WebPushManager) loadOrInit() error {
 	raw, err := os.ReadFile(m.statePath)
-	if err == nil {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read webpush state %s: %w", m.statePath, err)
+		}
+	} else {
 		var disk webPushDiskState
-		if json.Unmarshal(raw, &disk) == nil && disk.VAPIDPrivateD != "" && disk.VAPIDPublic != "" {
-			if priv, perr := parseVAPIDPrivateKey(disk.VAPIDPrivateD); perr == nil {
-				m.privKey = priv
-				m.pubKeyB64 = disk.VAPIDPublic
-				for _, sub := range disk.Subscriptions {
-					if sub.Endpoint != "" && sub.Keys.P256dh != "" && sub.Keys.Auth != "" {
-						m.subscriptions[sub.Endpoint] = sub
-					}
-				}
-				return nil
+		if err := json.Unmarshal(raw, &disk); err != nil {
+			return fmt.Errorf("parse webpush state %s: %w", m.statePath, err)
+		}
+		if disk.VAPIDPrivateD == "" || disk.VAPIDPublic == "" {
+			return fmt.Errorf("invalid webpush state %s: missing VAPID keys", m.statePath)
+		}
+		priv, perr := parseVAPIDPrivateKey(disk.VAPIDPrivateD)
+		if perr != nil {
+			return fmt.Errorf("parse VAPID private key in %s: %w", m.statePath, perr)
+		}
+		m.privKey = priv
+		m.pubKeyB64 = disk.VAPIDPublic
+		for _, sub := range disk.Subscriptions {
+			if sub.Endpoint != "" && sub.Keys.P256dh != "" && sub.Keys.Auth != "" {
+				m.subscriptions[sub.Endpoint] = sub
 			}
 		}
+		return nil
 	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -206,7 +308,7 @@ func (m *WebPushManager) HandleSubscribe(w http.ResponseWriter, r *http.Request)
 		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if !strings.HasPrefix(sub.Endpoint, "https://") || sub.Keys.P256dh == "" || sub.Keys.Auth == "" {
+	if err := validatePushEndpoint(sub.Endpoint, m.allowPrivateEndpoints); err != nil || sub.Keys.P256dh == "" || sub.Keys.Auth == "" {
 		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid push subscription"})
 		return
 	}
@@ -320,6 +422,9 @@ func (m *WebPushManager) BroadcastAsync(payload WebPushPayload) {
 }
 
 func (m *WebPushManager) sendOne(ctx context.Context, sub PushSubscription, plaintext []byte) (int, error) {
+	if err := validatePushEndpoint(sub.Endpoint, m.allowPrivateEndpoints); err != nil {
+		return 0, err
+	}
 	body, err := encryptWebPushAES128GCM(sub.Keys.P256dh, sub.Keys.Auth, plaintext)
 	if err != nil {
 		return 0, err

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -702,8 +704,11 @@ func TestRootBasePath(t *testing.T) {
 		t.Fatalf("GET / expected 200, got %d", rootRec.Code)
 	}
 	body := rootRec.Body.String()
-	if !strings.Contains(body, `window.__QM_BASE_PATH__="";`) || !strings.Contains(body, `<base href="/" />`) {
-		t.Fatalf("expected injected root base path in index.html, got: %s", body)
+	if !strings.Contains(body, `<meta name="qm-base-path" content="" />`) || !strings.Contains(body, `<base href="/" />`) {
+		t.Fatalf("expected injected root base path meta in index.html, got: %s", body)
+	}
+	if strings.Contains(body, "<script>window.__QM_BASE_PATH__") {
+		t.Fatalf("did not expect inline base-path script in index.html, got: %s", body)
 	}
 
 	// GET /healthz and HEAD /healthz
@@ -812,6 +817,83 @@ func TestCSRFMultiValueForwardedHost(t *testing.T) {
 	reqBad.Header.Set("Origin", "https://proxy.internal")
 	if IsSameOriginRequest(reqBad) {
 		t.Fatal("expected Origin matching second X-Forwarded-Host entry to be rejected")
+	}
+
+	// Sec-Fetch-Site: none is rejected on mutating requests
+	reqSFSNone := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+	reqSFSNone.Header.Set("Sec-Fetch-Site", "none")
+	if IsSameOriginRequest(reqSFSNone) {
+		t.Fatal("expected Sec-Fetch-Site: none to be rejected on mutating request")
+	}
+
+	// Browser no-cors / navigate without Origin or Sec-Fetch-Site is rejected
+	for _, mode := range []string{"no-cors", "navigate"} {
+		reqMode := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+		reqMode.Header.Set("Sec-Fetch-Mode", mode)
+		if IsSameOriginRequest(reqMode) {
+			t.Fatalf("expected Sec-Fetch-Mode: %s without Origin/SFS to be rejected", mode)
+		}
+	}
+
+	// Origin scheme downgrade relative to X-Forwarded-Proto is rejected
+	reqProto := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+	reqProto.Host = "127.0.0.1:8505"
+	reqProto.Header.Set("X-Forwarded-Host", "laptop.tail999.ts.net")
+	reqProto.Header.Set("X-Forwarded-Proto", "https")
+	reqProto.Header.Set("Origin", "http://laptop.tail999.ts.net")
+	if IsSameOriginRequest(reqProto) {
+		t.Fatal("expected http Origin with X-Forwarded-Proto: https to be rejected")
+	}
+
+	// Malformed X-Forwarded-Host is rejected
+	reqBadXFH := httptest.NewRequest(http.MethodPost, "https://laptop.tail999.ts.net/mail/api/jmap/api", nil)
+	reqBadXFH.Header.Set("X-Forwarded-Host", "evil.example/path")
+	reqBadXFH.Header.Set("Origin", "https://evil.example/path")
+	if IsSameOriginRequest(reqBadXFH) {
+		t.Fatal("expected malformed X-Forwarded-Host to be rejected")
+	}
+}
+
+func TestDefaultCSPPinsIndexThemeScript(t *testing.T) {
+	var scriptSrc string
+	for _, part := range strings.Split(defaultCSP, ";") {
+		p := strings.TrimSpace(part)
+		if strings.HasPrefix(p, "script-src ") {
+			scriptSrc = p
+			break
+		}
+	}
+	if scriptSrc == "" {
+		t.Fatalf("missing script-src directive in defaultCSP: %q", defaultCSP)
+	}
+	if strings.Contains(scriptSrc, "'unsafe-inline'") {
+		t.Fatalf("script-src must not contain 'unsafe-inline': %q", scriptSrc)
+	}
+
+	rawHTML, err := os.ReadFile(filepath.Join("..", "..", "index.html"))
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	re := regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+	matches := re.FindAllSubmatch(rawHTML, -1)
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 inline <script> in index.html, found %d", len(matches))
+	}
+	sum := sha256.Sum256(matches[0][1])
+	wantHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+	if themeBootScriptHash != wantHash {
+		t.Fatalf("themeBootScriptHash mismatch:\ngot:  %s\nwant: %s", themeBootScriptHash, wantHash)
+	}
+	if !strings.Contains(scriptSrc, "'"+wantHash+"'") {
+		t.Fatalf("script-src %q missing pinned hash %q", scriptSrc, wantHash)
+	}
+
+	injected := string(injectBasePath(rawHTML, "/mail"))
+	if !strings.Contains(injected, `<meta name="qm-base-path" content="/mail" />`) {
+		t.Fatalf("expected injected qm-base-path meta tag, got: %s", injected)
+	}
+	if len(re.FindAllString(injected, -1)) != 1 {
+		t.Fatalf("injectBasePath must not add inline <script> tags")
 	}
 }
 
