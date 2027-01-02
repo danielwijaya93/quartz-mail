@@ -21,7 +21,14 @@ import (
 // boot <script> in index.html. TestDefaultCSPPinsIndexThemeScript keeps it in sync.
 const themeBootScriptHash = "sha256-+fAEB56GLu6JxngQFQtQ+x5Twvavuu9SvHZ2L+ykP7Q="
 
-const defaultCSP = "default-src 'self'; script-src 'self' '" + themeBootScriptHash + "'; style-src 'self' 'unsafe-inline'; " +
+// iframeHeightReporterScriptHash is the base64 SHA-256 hash of the sandboxed
+// srcdoc iframe HEIGHT_REPORTER_SCRIPT in src/client/utils/sanitize.ts.
+// Chromium/browsers intersect parent CSP with srcdoc iframe meta CSP, so this
+// hash must also appear in defaultCSP's script-src (without re-enabling
+// 'unsafe-inline'). TestDefaultCSPPinsIndexThemeScript keeps it in sync.
+const iframeHeightReporterScriptHash = "sha256-VvDVP9QE+eygXF57ZoLIDxAvwed2CQir5QQ8+q3YJQc="
+
+const defaultCSP = "default-src 'self'; script-src 'self' '" + themeBootScriptHash + "' '" + iframeHeightReporterScriptHash + "'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
 	"object-src 'none'; base-uri 'self'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
 
