@@ -35,13 +35,45 @@ interface MessageCardProps {
   client: JmapClient;
   expanded: boolean;
   loadingBody: boolean;
-  onToggleExpand: () => void;
-  onToggleStar: () => void;
+  onToggleExpand: (emailId: string) => void;
+  onToggleStar: (emailId: string) => void;
   onReply: (email: EmailFull) => void;
   onEditDraft?: (email: EmailFull) => void;
-  onLoadFullBody: () => void;
+  onLoadFullBody: (emailId: string) => void;
   onPreviewAttachment: (att: EmailBodyPart) => void;
   onNotify?: (msg: string) => void;
+}
+
+type IframeMessageHandler = (data: { type?: unknown; height?: unknown; text?: unknown }) => void;
+
+const iframeHandlers = new WeakMap<Window, IframeMessageHandler>();
+let globalListenerCount = 0;
+
+function dispatchIframeMessage(event: MessageEvent): void {
+  const source = event.source;
+  if (!source || typeof source !== 'object') return;
+  const handler = iframeHandlers.get(source as Window);
+  if (!handler) return;
+  const data = event.data as { type?: unknown; height?: unknown; text?: unknown } | null;
+  if (!data) return;
+  handler(data);
+}
+
+function registerIframeHandler(win: Window, handler: IframeMessageHandler): () => void {
+  iframeHandlers.set(win, handler);
+  if (globalListenerCount === 0) {
+    window.addEventListener('message', dispatchIframeMessage);
+  }
+  globalListenerCount += 1;
+  return () => {
+    if (iframeHandlers.get(win) === handler) {
+      iframeHandlers.delete(win);
+    }
+    globalListenerCount = Math.max(0, globalListenerCount - 1);
+    if (globalListenerCount === 0) {
+      window.removeEventListener('message', dispatchIframeMessage);
+    }
+  };
 }
 
 function renderLinkifiedText(text: string) {
@@ -83,6 +115,8 @@ export const MessageCard = memo(function MessageCard({
   const [iframeHeight, setIframeHeight] = useState(28);
   const [copiedMsg, setCopiedMsg] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const { isDark: isDarkTheme } = useTheme();
   const renderDark = isDarkTheme && !forceLightCard;
 
@@ -139,15 +173,12 @@ export const MessageCard = memo(function MessageCard({
   }, [email.attachments, preparedHtml?.usedInlineCids]);
 
   // Auto-resize & code-block copy handler from our hash-pinned iframe script.
-  // Strictly validates event.source === iframe.contentWindow.
+  // Dispatched via a single module-level listener + WeakMap<Window, Handler>.
   useEffect(() => {
-    const iframe = iframeRef.current;
-    if (!iframe || !expanded || !preparedHtml) return;
+    const win = iframeRef.current?.contentWindow;
+    if (!win || !expanded || !preparedHtml) return;
 
-    const onMessage = (event: MessageEvent) => {
-      if (event.source !== iframe.contentWindow) return;
-      const data = event.data as { type?: unknown; height?: unknown; text?: unknown } | null;
-      if (!data) return;
+    return registerIframeHandler(win, (data) => {
       if (data.type === 'quartz-mail:height') {
         const h =
           typeof data.height === 'number' && Number.isFinite(data.height) ? Math.ceil(data.height) : 0;
@@ -155,14 +186,11 @@ export const MessageCard = memo(function MessageCard({
       } else if (data.type === 'quartz-mail:copy' && typeof data.text === 'string') {
         navigator.clipboard
           ?.writeText(data.text)
-          .then(() => onNotify?.('Code copied'))
-          .catch(() => onNotify?.('Clipboard unavailable'));
+          .then(() => onNotifyRef.current?.('Code copied'))
+          .catch(() => onNotifyRef.current?.('Clipboard unavailable'));
       }
-    };
-
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [expanded, onNotify, preparedHtml]);
+    });
+  }, [expanded, preparedHtml]);
 
   // Drafts edit in place: clicking or activating the expanded body opens the
   // inline composer in the thread once the body has finished loading.
@@ -205,7 +233,7 @@ export const MessageCard = memo(function MessageCard({
   if (!expanded) {
     return (
       <div
-        onClick={onToggleExpand}
+        onClick={() => onToggleExpand(email.id)}
         className="flex items-center gap-3 px-4 sm:px-5 py-3 border-b border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
       >
         <div
@@ -230,7 +258,7 @@ export const MessageCard = memo(function MessageCard({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onToggleStar();
+              onToggleStar(email.id);
             }}
             aria-label={isStarred ? 'Unstar' : 'Star'}
             className="p-1 hover:text-amber-500 cursor-pointer"
@@ -250,7 +278,7 @@ export const MessageCard = memo(function MessageCard({
     <article className="border-b border-[var(--border)] bg-[var(--surface)] px-4 sm:px-5 py-4">
       {/* Message Header — click anywhere on header to collapse */}
       <div
-        onClick={onToggleExpand}
+        onClick={() => onToggleExpand(email.id)}
         title="Click to collapse message"
         className="flex items-start gap-3 -mx-2 px-2 py-1 rounded-lg hover:bg-[var(--surface-hover)]/50 cursor-pointer transition-colors"
       >
@@ -279,7 +307,7 @@ export const MessageCard = memo(function MessageCard({
             >
               <span
                 className="mr-1 cursor-pointer hidden sm:inline"
-                onClick={onToggleExpand}
+                onClick={() => onToggleExpand(email.id)}
                 title={formatFullDateTime(email.receivedAt)}
               >
                 {formatFullDateTime(email.receivedAt)}
@@ -306,7 +334,7 @@ export const MessageCard = memo(function MessageCard({
               )}
               <button
                 type="button"
-                onClick={onToggleStar}
+                onClick={() => onToggleStar(email.id)}
                 aria-label={isStarred ? 'Unstar' : 'Star'}
                 className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-amber-500 cursor-pointer"
               >
@@ -334,7 +362,7 @@ export const MessageCard = memo(function MessageCard({
               </button>
               <button
                 type="button"
-                onClick={onToggleExpand}
+                onClick={() => onToggleExpand(email.id)}
                 title="Collapse message"
                 aria-label="Collapse message"
                 className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
@@ -441,7 +469,7 @@ export const MessageCard = memo(function MessageCard({
             Message clipped.{' '}
             <button
               type="button"
-              onClick={onLoadFullBody}
+              onClick={() => onLoadFullBody(email.id)}
               className="text-[var(--accent)] font-medium hover:underline cursor-pointer"
             >
               Load full message

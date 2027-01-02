@@ -32,6 +32,19 @@ export type EmailChangesResult =
       destroyed: string[];
     };
 
+export type EmailQueryChangesResult =
+  | { cannotCalculateChanges: true }
+  | {
+      cannotCalculateChanges: false;
+      oldQueryState: string;
+      newQueryState: string;
+      total?: number;
+      removed: string[];
+      added: { id: string; index: number }[];
+    };
+
+const MAX_EMAIL_CHANGES_PAGES = 20;
+
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException
     ? err.name === 'AbortError' || err.name === 'TimeoutError'
@@ -89,7 +102,11 @@ export class JmapClient {
     }
     this.accountId = primary;
     const coreCap = session.capabilities[JMAP_CORE] as { maxObjectsInGet?: number } | undefined;
-    this.maxObjectsInGet = Math.min(coreCap?.maxObjectsInGet ?? 200, 200);
+    const serverMax = coreCap?.maxObjectsInGet;
+    this.maxObjectsInGet =
+      typeof serverMax === 'number' && Number.isFinite(serverMax) && serverMax > 0
+        ? Math.floor(serverMax)
+        : 200;
   }
 
   /**
@@ -226,27 +243,57 @@ export class JmapClient {
   async fetchEmailChanges(sinceState: string, signal?: AbortSignal): Promise<EmailChangesResult> {
     if (!sinceState) return { cannotCalculateChanges: true };
     try {
-      const res = await this.call(
-        [['Email/changes', { accountId: this.accountId, sinceState, maxChanges: 100 }, 'ec']],
-        [JMAP_CORE, JMAP_MAIL],
-        signal,
-      );
-      const ec = res.methodResponses.find((r) => r[2] === 'ec')?.[1] as
-        | {
-            newState?: string;
-            hasMoreChanges?: boolean;
-            created?: string[];
-            updated?: string[];
-            destroyed?: string[];
-          }
-        | undefined;
+      const created = new Set<string>();
+      const updated = new Set<string>();
+      const destroyed = new Set<string>();
+      let currentState = sinceState;
+      let hasMoreChanges = false;
+
+      for (let page = 0; page < MAX_EMAIL_CHANGES_PAGES; page++) {
+        const res = await this.call(
+          [['Email/changes', { accountId: this.accountId, sinceState: currentState, maxChanges: 100 }, 'ec']],
+          [JMAP_CORE, JMAP_MAIL],
+          signal,
+        );
+        const ec = res.methodResponses.find((r) => r[2] === 'ec')?.[1] as
+          | {
+              newState?: string;
+              hasMoreChanges?: boolean;
+              created?: string[];
+              updated?: string[];
+              destroyed?: string[];
+            }
+          | undefined;
+
+        for (const id of ec?.created ?? []) {
+          destroyed.delete(id);
+          created.add(id);
+        }
+        for (const id of ec?.updated ?? []) {
+          if (!destroyed.has(id)) updated.add(id);
+        }
+        for (const id of ec?.destroyed ?? []) {
+          created.delete(id);
+          updated.delete(id);
+          destroyed.add(id);
+        }
+
+        const nextState = ec?.newState ?? currentState;
+        hasMoreChanges = Boolean(ec?.hasMoreChanges);
+        if (hasMoreChanges && nextState === currentState) {
+          return { cannotCalculateChanges: true };
+        }
+        currentState = nextState;
+        if (!hasMoreChanges) break;
+      }
+
       return {
         cannotCalculateChanges: false,
-        newState: ec?.newState ?? sinceState,
-        hasMoreChanges: Boolean(ec?.hasMoreChanges),
-        created: ec?.created ?? [],
-        updated: ec?.updated ?? [],
-        destroyed: ec?.destroyed ?? [],
+        newState: currentState,
+        hasMoreChanges,
+        created: [...created],
+        updated: [...updated],
+        destroyed: [...destroyed],
       };
     } catch (err) {
       if (err instanceof JmapError && err.type === 'cannotCalculateChanges') {
@@ -254,6 +301,74 @@ export class JmapClient {
       }
       throw err;
     }
+  }
+
+  async fetchEmailQueryChanges(
+    filter: Record<string, unknown>,
+    sinceQueryState: string,
+    signal?: AbortSignal,
+  ): Promise<EmailQueryChangesResult> {
+    if (!sinceQueryState) return { cannotCalculateChanges: true };
+    try {
+      const res = await this.call(
+        [
+          [
+            'Email/queryChanges',
+            {
+              accountId: this.accountId,
+              filter,
+              sort: [{ property: 'receivedAt', isAscending: false }],
+              collapseThreads: true,
+              sinceQueryState,
+              maxChanges: 100,
+              calculateTotal: true,
+            },
+            'qc',
+          ],
+        ],
+        [JMAP_CORE, JMAP_MAIL],
+        signal,
+      );
+      const qc = res.methodResponses.find((r) => r[2] === 'qc')?.[1] as
+        | {
+            oldQueryState?: string;
+            newQueryState?: string;
+            total?: number;
+            removed?: string[];
+            added?: { id: string; index: number }[];
+          }
+        | undefined;
+      if (!qc?.newQueryState) {
+        return { cannotCalculateChanges: true };
+      }
+      return {
+        cannotCalculateChanges: false,
+        oldQueryState: qc.oldQueryState ?? sinceQueryState,
+        newQueryState: qc.newQueryState,
+        total: qc.total,
+        removed: qc.removed ?? [],
+        added: qc.added ?? [],
+      };
+    } catch (err) {
+      if (
+        err instanceof JmapError &&
+        (err.type === 'cannotCalculateChanges' || err.type === 'tooManyChanges')
+      ) {
+        return { cannotCalculateChanges: true };
+      }
+      throw err;
+    }
+  }
+
+  async fetchThreadEmailIds(threadId: string, signal?: AbortSignal): Promise<string[] | null> {
+    const res = await this.call(
+      [['Thread/get', { accountId: this.accountId, ids: [threadId] }, 't']],
+      [JMAP_CORE, JMAP_MAIL],
+      signal,
+    );
+    const list = (res.methodResponses.find((r) => r[2] === 't')?.[1] as { list?: { id: string; emailIds: string[] }[] } | undefined)?.list ?? [];
+    const thread = list.find((t) => t.id === threadId);
+    return thread ? thread.emailIds : null;
   }
 
   async updateEmails(update: Record<string, Record<string, unknown>>, destroy?: string[]): Promise<void> {

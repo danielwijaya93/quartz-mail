@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -121,6 +121,22 @@ export function ThreadView({
   const [progressExpanded, setProgressExpanded] = useState(false);
   const latestRef = useRef<HTMLDivElement | null>(null);
   const lastReplyTriggerRef = useRef(replyTrigger);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
+  const stableNotify = useCallback((msg: string) => {
+    onNotifyRef.current(msg);
+  }, []);
+
+  const handleCardReply = useCallback((target: EmailFull) => {
+    setEditingDraft(null);
+    setReplyState({ mode: 'reply', target });
+  }, []);
+
+  const handleCardEditDraft = useCallback((target: EmailFull) => {
+    setReplyState(null);
+    setEditingDraft({ snapshot: target, activeId: target.id });
+  }, []);
 
   // Reset inline reply & middle collapse when switching threads
   useEffect(() => {
@@ -375,19 +391,13 @@ export function ThreadView({
                       client={client}
                       expanded={expandedIds.has(email.id)}
                       loadingBody={loadingBodyIds.has(email.id)}
-                      onToggleExpand={() => onToggleExpand(email.id)}
-                      onToggleStar={() => onToggleStarMessage(email.id)}
-                      onReply={(target) => {
-                        setEditingDraft(null);
-                        setReplyState({ mode: 'reply', target });
-                      }}
-                      onEditDraft={(target) => {
-                        setReplyState(null);
-                        setEditingDraft({ snapshot: target, activeId: target.id });
-                      }}
-                      onLoadFullBody={() => onLoadFullBody(email.id)}
+                      onToggleExpand={onToggleExpand}
+                      onToggleStar={onToggleStarMessage}
+                      onReply={handleCardReply}
+                      onEditDraft={handleCardEditDraft}
+                      onLoadFullBody={onLoadFullBody}
                       onPreviewAttachment={onPreviewAttachment}
-                      onNotify={onNotify}
+                      onNotify={stableNotify}
                     />
                   </div>
                 );
