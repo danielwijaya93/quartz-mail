@@ -438,11 +438,10 @@ func TestWebPushBroadcastAsync_DeliveryAndPruning(t *testing.T) {
 	m.subscriptions[subOK.Endpoint] = subOK
 	m.subscriptions[sub404.Endpoint] = sub404
 	m.subscriptions[sub410.Endpoint] = sub410
-	if err := m.saveLocked(); err != nil {
-		m.mu.Unlock()
+	m.mu.Unlock()
+	if err := m.save(); err != nil {
 		t.Fatal(err)
 	}
-	m.mu.Unlock()
 
 	wantPayload := WebPushPayload{
 		Title:              "Biometric approval needed",
@@ -596,5 +595,169 @@ func TestWebPushSubscribeSSRFValidation(t *testing.T) {
 	m.HandleSubscribe(rec, httptest.NewRequest(http.MethodPost, "/api/push/subscribe", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid public endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWebPushBroadcastAsync_SlowSubscriberDoesNotStarveFast(t *testing.T) {
+	fastDelivered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var fastOnce sync.Once
+	var allDone sync.WaitGroup
+	allDone.Add(4)
+
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer allDone.Done()
+		switch r.URL.Path {
+		case "/push/slow":
+			<-releaseSlow
+			w.WriteHeader(http.StatusCreated)
+		case "/push/fast":
+			fastOnce.Do(func() { close(fastDelivered) })
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer pushSrv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "webpush.json")
+	m, err := NewWebPushManager("user@example.com", statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.httpClient = pushSrv.Client()
+	m.allowPrivateEndpoints = true
+
+	// Register slow subscribers first to verify fan-out runs concurrently.
+	for i := range 3 {
+		slowSub, _, _ := makeTestSubscription(t, pushSrv.URL+"/push/slow?i="+string(rune('0'+i)))
+		m.mu.Lock()
+		m.subscriptions[slowSub.Endpoint] = slowSub
+		m.mu.Unlock()
+	}
+	fastSub, _, _ := makeTestSubscription(t, pushSrv.URL+"/push/fast")
+	m.mu.Lock()
+	m.subscriptions[fastSub.Endpoint] = fastSub
+	m.mu.Unlock()
+
+	m.BroadcastAsync(WebPushPayload{Title: "Quartz Mail", Body: "New mail"})
+
+	select {
+	case <-fastDelivered:
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("fast subscriber stalled behind slow subscriber")
+	}
+	close(releaseSlow)
+	doneCh := make(chan struct{})
+	go func() {
+		allDone.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow subscribers to finish after release")
+	}
+}
+
+func TestWebPushHandleTestPush_ConcurrentDelivery(t *testing.T) {
+	fastDelivered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var fastOnce sync.Once
+
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/push/slow":
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusCreated)
+		case "/push/fast":
+			fastOnce.Do(func() { close(fastDelivered) })
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer pushSrv.Close()
+
+	statePath := filepath.Join(t.TempDir(), "webpush.json")
+	m, err := NewWebPushManager("user@example.com", statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.httpClient = pushSrv.Client()
+	m.allowPrivateEndpoints = true
+
+	slowSub, _, _ := makeTestSubscription(t, pushSrv.URL+"/push/slow")
+	fastSub, _, _ := makeTestSubscription(t, pushSrv.URL+"/push/fast")
+	m.mu.Lock()
+	m.subscriptions[slowSub.Endpoint] = slowSub
+	m.subscriptions[fastSub.Endpoint] = fastSub
+	m.mu.Unlock()
+
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		m.HandleTestPush(rec, httptest.NewRequest(http.MethodPost, "/api/push/test", nil))
+		done <- rec.Code
+	}()
+
+	select {
+	case <-fastDelivered:
+		close(releaseSlow)
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("HandleTestPush fast subscriber stalled behind slow subscriber")
+	}
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("expected 200 from HandleTestPush, got %d", code)
+	}
+}
+
+func TestWebPushSave_ConcurrentOrderingAndReads(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "webpush.json")
+	m, err := NewWebPushManager("user@example.com", statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.allowPrivateEndpoints = true
+
+	const n = 20
+	var wg sync.WaitGroup
+	wg.Add(n + 1)
+	for i := range n {
+		go func(idx int) {
+			defer wg.Done()
+			sub, _, _ := makeTestSubscription(t, "https://fcm.googleapis.com/fcm/send/sub-"+string(rune('a'+idx)))
+			body, _ := json.Marshal(sub)
+			rec := httptest.NewRecorder()
+			m.HandleSubscribe(rec, httptest.NewRequest(http.MethodPost, "/api/push/subscribe", bytes.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Errorf("subscribe %d failed: %d", idx, rec.Code)
+			}
+		}(i)
+	}
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if m.PublicKey() == "" {
+				t.Error("expected non-empty public key")
+			}
+		}
+	}()
+	wg.Wait()
+
+	reloaded, err := NewWebPushManager("user@example.com", statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.mu.Lock()
+	got := len(reloaded.subscriptions)
+	reloaded.mu.Unlock()
+	if got != n {
+		t.Fatalf("expected %d persisted subscriptions after concurrent subscribes, got %d", n, got)
 	}
 }

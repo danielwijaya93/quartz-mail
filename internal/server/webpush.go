@@ -54,6 +54,11 @@ type webPushDiskState struct {
 	Subscriptions []PushSubscription `json:"subscriptions"`
 }
 
+const (
+	maxConcurrentPushDeliveries = 8
+	perSubscriberPushTimeout    = 10 * time.Second
+)
+
 // WebPushManager manages VAPID keys, browser subscriptions, and RFC 8291
 // aes128gcm encrypted Web Push delivery using pure Go 1.24 stdlib.
 type WebPushManager struct {
@@ -62,6 +67,7 @@ type WebPushManager struct {
 	httpClient            *http.Client
 	allowPrivateEndpoints bool
 
+	saveMu        sync.Mutex
 	mu            sync.Mutex
 	privKey       *ecdsa.PrivateKey
 	pubKeyB64     string
@@ -236,7 +242,7 @@ func (m *WebPushManager) loadOrInit() error {
 	}
 	m.privKey = priv
 	m.pubKeyB64 = base64.RawURLEncoding.EncodeToString(ecdhKey.PublicKey().Bytes())
-	return m.saveLocked()
+	return m.save()
 }
 
 func parseVAPIDPrivateKey(dB64 string) (*ecdsa.PrivateKey, error) {
@@ -262,20 +268,23 @@ func parseVAPIDPrivateKey(dB64 string) (*ecdsa.PrivateKey, error) {
 	}, nil
 }
 
-func (m *WebPushManager) saveLocked() error {
+func (m *WebPushManager) snapshotDiskStateLocked() (webPushDiskState, error) {
 	ecdhKey, err := m.privKey.ECDH()
 	if err != nil {
-		return err
+		return webPushDiskState{}, err
 	}
 	subs := make([]PushSubscription, 0, len(m.subscriptions))
 	for _, s := range m.subscriptions {
 		subs = append(subs, s)
 	}
-	disk := webPushDiskState{
+	return webPushDiskState{
 		VAPIDPrivateD: base64.RawURLEncoding.EncodeToString(ecdhKey.Bytes()),
 		VAPIDPublic:   m.pubKeyB64,
 		Subscriptions: subs,
-	}
+	}, nil
+}
+
+func (m *WebPushManager) writeDiskState(disk webPushDiskState) error {
 	data, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
 		return err
@@ -286,6 +295,34 @@ func (m *WebPushManager) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, m.statePath)
+}
+
+// save snapshots state under m.mu and writes it to disk serialized by saveMu
+// so file I/O never blocks m.mu readers and concurrent saves stay ordered.
+func (m *WebPushManager) save() error {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	m.mu.Lock()
+	disk, err := m.snapshotDiskStateLocked()
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return m.writeDiskState(disk)
+}
+
+func (m *WebPushManager) pruneSubscription(endpoint string) {
+	m.mu.Lock()
+	_, ok := m.subscriptions[endpoint]
+	if ok {
+		delete(m.subscriptions, endpoint)
+	}
+	m.mu.Unlock()
+	if ok {
+		if err := m.save(); err != nil {
+			log.Printf("webpush: save after prune failed: %v", err)
+		}
+	}
 }
 
 // PublicKey returns the base64url-encoded uncompressed VAPID P-256 public key.
@@ -314,9 +351,8 @@ func (m *WebPushManager) HandleSubscribe(w http.ResponseWriter, r *http.Request)
 	}
 	m.mu.Lock()
 	m.subscriptions[sub.Endpoint] = sub
-	err := m.saveLocked()
 	m.mu.Unlock()
-	if err != nil {
+	if err := m.save(); err != nil {
 		log.Printf("webpush: save subscription failed: %v", err)
 	}
 	writeStatusJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -332,9 +368,65 @@ func (m *WebPushManager) HandleUnsubscribe(w http.ResponseWriter, r *http.Reques
 	}
 	m.mu.Lock()
 	delete(m.subscriptions, body.Endpoint)
-	_ = m.saveLocked()
 	m.mu.Unlock()
+	if err := m.save(); err != nil {
+		log.Printf("webpush: save unsubscribe failed: %v", err)
+	}
 	writeStatusJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type pushDeliveryResult struct {
+	sent    int
+	lastErr string
+}
+
+func (m *WebPushManager) deliverAll(parentCtx context.Context, subs []PushSubscription, rawPayload []byte, logErrors bool) pushDeliveryResult {
+	if len(subs) == 0 {
+		return pushDeliveryResult{}
+	}
+	workers := len(subs)
+	if workers > maxConcurrentPushDeliveries {
+		workers = maxConcurrentPushDeliveries
+	}
+	jobs := make(chan PushSubscription, len(subs))
+	for _, sub := range subs {
+		jobs <- sub
+	}
+	close(jobs)
+
+	var (
+		mu  sync.Mutex
+		res pushDeliveryResult
+		wg  sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for sub := range jobs {
+				ctx, cancel := context.WithTimeout(parentCtx, perSubscriberPushTimeout)
+				status, err := m.sendOne(ctx, sub, rawPayload)
+				cancel()
+				if err != nil {
+					if logErrors {
+						log.Printf("webpush: send failed (%d): %v", status, err)
+					}
+					mu.Lock()
+					res.lastErr = err.Error()
+					mu.Unlock()
+					if status == http.StatusNotFound || status == http.StatusGone {
+						m.pruneSubscription(sub.Endpoint)
+					}
+					continue
+				}
+				mu.Lock()
+				res.sent++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return res
 }
 
 func (m *WebPushManager) HandleTestPush(w http.ResponseWriter, r *http.Request) {
@@ -353,27 +445,12 @@ func (m *WebPushManager) HandleTestPush(w http.ResponseWriter, r *http.Request) 
 		Body:  "Push notifications are active on this device.",
 		Tag:   "quartz-mail-test",
 	})
-	sent := 0
-	var lastErr string
-	for _, sub := range subs {
-		status, err := m.sendOne(r.Context(), sub, rawPayload)
-		if err != nil {
-			lastErr = err.Error()
-			if status == http.StatusNotFound || status == http.StatusGone {
-				m.mu.Lock()
-				delete(m.subscriptions, sub.Endpoint)
-				_ = m.saveLocked()
-				m.mu.Unlock()
-			}
-			continue
-		}
-		sent++
-	}
-	if sent == 0 {
-		writeStatusJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": lastErr})
+	res := m.deliverAll(r.Context(), subs, rawPayload, false)
+	if res.sent == 0 {
+		writeStatusJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": res.lastErr})
 		return
 	}
-	writeStatusJSON(w, http.StatusOK, map[string]any{"ok": true, "sent": sent})
+	writeStatusJSON(w, http.StatusOK, map[string]any{"ok": true, "sent": res.sent})
 }
 
 // BroadcastAsync sends payload to all registered browser push subscriptions in the background.
@@ -398,25 +475,9 @@ func (m *WebPushManager) BroadcastAsync(payload WebPushPayload) {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		sent := 0
-		for _, sub := range subs {
-			status, err := m.sendOne(ctx, sub, rawPayload)
-			if err != nil {
-				log.Printf("webpush: send failed (%d): %v", status, err)
-			} else {
-				sent++
-			}
-			if status == http.StatusNotFound || status == http.StatusGone {
-				m.mu.Lock()
-				delete(m.subscriptions, sub.Endpoint)
-				_ = m.saveLocked()
-				m.mu.Unlock()
-			}
-		}
-		if sent > 0 {
-			log.Printf("webpush: delivered %q to %d/%d subscriber(s)", payload.Title, sent, len(subs))
+		res := m.deliverAll(context.Background(), subs, rawPayload, true)
+		if res.sent > 0 {
+			log.Printf("webpush: delivered %q to %d/%d subscriber(s)", payload.Title, res.sent, len(subs))
 		}
 	}()
 }
