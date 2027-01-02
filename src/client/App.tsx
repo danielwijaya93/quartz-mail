@@ -146,6 +146,13 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [app.searchQuery]);
 
+  // Clear pending search debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    };
+  }, []);
+
   // Open/close native permanent-delete confirmation dialog
   useEffect(() => {
     const dialog = confirmDeleteDialogRef.current;

@@ -260,4 +260,54 @@ describe('prepareEmailIframeDoc (HTML sanitization & iframe isolation)', () => {
     // Dark surface styling applied
     expect(srcDoc).toContain('#16181d');
   });
+
+  it('blocks remote CSS url() reliably across consecutive calls (no /gi lastIndex leak)', () => {
+    const html = [
+      '<div style="background-image: url(\'https://tracker.example/bg.png\')">banner</div>',
+      '<style>.hero { background: url(https://tracker.example/hero.jpg); }</style>',
+    ].join('');
+
+    for (let i = 0; i < 2; i++) {
+      const { srcDoc, hasBlockedRemoteImages } = prepareEmailIframeDoc(html, {
+        allowRemoteImages: false,
+        cidMap: new Map(),
+        appOrigin: 'https://mail.tailnet.ts.net',
+      });
+      const rootHtml = extractRootHtml(srcDoc);
+      expect(hasBlockedRemoteImages).toBe(true);
+      expect(rootHtml).not.toMatch(/url\(\s*['"]?\s*https?:\/\//i);
+    }
+  });
+
+  it('blocks remote img and source srcset attributes when allowRemoteImages is false', () => {
+    const html = [
+      '<img src="https://tracker.example/1x.png" srcset="https://tracker.example/2x.png 2x" alt="both">',
+      '<img srcset="https://tracker.example/only-2x.png 2x" alt="srcset-only">',
+      '<picture><source srcset="https://tracker.example/hero.webp 1x, https://tracker.example/hero@2x.webp 2x"></picture>',
+    ].join('');
+
+    const { srcDoc, hasBlockedRemoteImages } = prepareEmailIframeDoc(html, {
+      allowRemoteImages: false,
+      cidMap: new Map(),
+      appOrigin: 'https://mail.tailnet.ts.net',
+    });
+
+    const rootHtml = extractRootHtml(srcDoc);
+    expect(hasBlockedRemoteImages).toBe(true);
+    expect(rootHtml).not.toMatch(/\bsrcset\s*=/i);
+    expect(rootHtml).toContain('data-blocked-src="https://tracker.example/1x.png"');
+    expect(rootHtml).toContain('data-blocked-src="https://tracker.example/only-2x.png"');
+    expect(rootHtml).toContain('data-blocked-src="https://tracker.example/hero.webp"');
+    expect(rootHtml.match(/src="data:image\/gif;base64,/g)).toHaveLength(3);
+  });
+
+  it('does not add target or rel to anchor tags without href', () => {
+    const { srcDoc } = prepareEmailIframeDoc('<a name="top">top</a>', {
+      allowRemoteImages: false,
+      cidMap: new Map(),
+    });
+    const rootHtml = extractRootHtml(srcDoc);
+    expect(rootHtml).not.toContain('target=');
+    expect(rootHtml).not.toContain('rel=');
+  });
 });
