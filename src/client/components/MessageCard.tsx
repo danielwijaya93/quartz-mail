@@ -7,6 +7,7 @@ import {
   Eye,
   Image as ImageIcon,
   Paperclip,
+  Pencil,
   Reply,
   Star,
   Sun,
@@ -94,6 +95,9 @@ export const MessageCard = memo(function MessageCard({
   const htmlValue = htmlPartId ? email.bodyValues?.[htmlPartId] : undefined;
   const textValue = textPartId ? email.bodyValues?.[textPartId] : undefined;
   const isTruncated = Boolean(htmlValue?.isTruncated || textValue?.isTruncated);
+  const hasBodyParts = Boolean(textPartId || htmlPartId);
+  const bodyLoaded = !hasBodyParts || Boolean(textValue || htmlValue);
+  const canEditDraft = Boolean(isDraft && onEditDraft && !loadingBody && bodyLoaded);
 
   // Skip DOMPurify / HTML sanitization / quote splitting entirely when collapsed
   const cidMap = useMemo(() => {
@@ -160,14 +164,23 @@ export const MessageCard = memo(function MessageCard({
     return () => window.removeEventListener('message', onMessage);
   }, [expanded, onNotify, preparedHtml]);
 
-  // Drafts edit in place: clicking the expanded body opens the inline
-  // composer in the thread. Buttons keep their own actions (handler bails);
-  // links in a draft body edit instead of navigating. Non-drafts unaffected.
+  // Drafts edit in place: clicking or activating the expanded body opens the
+  // inline composer in the thread once the body has finished loading.
+  // Buttons keep their own actions (handler bails); links edit on click.
   const handleDraftBodyClick = (e: React.MouseEvent) => {
-    if (!isDraft || !onEditDraft) return;
+    if (!canEditDraft || !onEditDraft) return;
     const target = e.target as HTMLElement;
     if (target.closest('button')) return;
     if (target.closest('a')) e.preventDefault();
+    onEditDraft(email);
+  };
+
+  const handleDraftBodyKeyDown = (e: React.KeyboardEvent) => {
+    if (!canEditDraft || !onEditDraft) return;
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, a, input, textarea, select')) return;
+    e.preventDefault();
     onEditDraft(email);
   };
 
@@ -299,6 +312,18 @@ export const MessageCard = memo(function MessageCard({
               >
                 <Star className={`w-4 h-4 ${isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
               </button>
+              {isDraft && onEditDraft && (
+                <button
+                  type="button"
+                  disabled={!canEditDraft}
+                  onClick={() => onEditDraft(email)}
+                  title={canEditDraft ? 'Edit draft' : 'Loading draft…'}
+                  aria-label="Edit draft"
+                  className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onReply(email)}
@@ -343,12 +368,21 @@ export const MessageCard = memo(function MessageCard({
         </div>
       )}
 
-      {/* Body — drafts: click to edit inline (see handleDraftBodyClick) */}
-      <div
-        onClick={isDraft && onEditDraft ? handleDraftBodyClick : undefined}
-        title={isDraft && onEditDraft ? 'Click to edit draft' : undefined}
-        className={`mt-4 ml-0 sm:ml-12 ${isDraft && onEditDraft ? 'cursor-text' : ''}`}
-      >
+      {/* Body — drafts: click or press Enter/Space to edit inline */}
+      <div className="mt-4 ml-0 sm:ml-12">
+        <div
+          role={canEditDraft ? 'button' : undefined}
+          tabIndex={canEditDraft ? 0 : undefined}
+          aria-label={canEditDraft ? 'Edit draft' : undefined}
+          onClick={canEditDraft ? handleDraftBodyClick : undefined}
+          onKeyDown={canEditDraft ? handleDraftBodyKeyDown : undefined}
+          title={canEditDraft ? 'Click to edit draft' : undefined}
+          className={
+            canEditDraft
+              ? 'cursor-text rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'
+              : ''
+          }
+        >
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
@@ -363,9 +397,6 @@ export const MessageCard = memo(function MessageCard({
                 height: `${iframeHeight}px`,
                 border: 0,
                 display: 'block',
-                // Drafts edit on body click; clicks inside the sandboxed
-                // iframe never reach the parent, so let them pass through.
-                pointerEvents: isDraft && onEditDraft ? 'none' : undefined,
               }}
             />
             {htmlSplit?.quoted && (
@@ -403,6 +434,7 @@ export const MessageCard = memo(function MessageCard({
         ) : (
           <div className="text-sm text-[var(--fg-muted)] italic">{email.preview || '(empty message)'}</div>
         )}
+        </div>
 
         {isTruncated && (
           <div className="mt-3 text-xs text-[var(--fg-muted)]">

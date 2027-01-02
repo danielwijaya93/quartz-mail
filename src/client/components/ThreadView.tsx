@@ -111,10 +111,10 @@ export function ThreadView({
   onNotify,
 }: ThreadViewProps) {
   const [replyState, setReplyState] = useState<{ mode: ReplyMode; target: EmailFull } | null>(null);
-  // Snapshot of the draft being edited inline (null when none). Kept as the
-  // object clicked, not just an id: autosave replaces the server draft id,
-  // and the composer must survive that swap without remounting.
-  const [editingDraft, setEditingDraft] = useState<EmailFull | null>(null);
+  // Snapshot of the draft being edited inline plus its latest server id
+  // (null when none). Kept as an object so the composer survives autosave's
+  // server id swap without remounting while hiding only that draft's card.
+  const [editingDraft, setEditingDraft] = useState<{ snapshot: EmailFull; activeId: string } | null>(null);
   const [showMiddleCollapsed, setShowMiddleCollapsed] = useState(false);
   // Progress draft ids change on every upsert (card remounts), so the
   // expanded-steps preference lives here, keyed to the viewed thread.
@@ -139,12 +139,13 @@ export function ThreadView({
 
   const progressDrafts = emails.filter((e) => isProgressDraft(e));
   const allRegularEmails = emails.filter((e) => !isProgressDraft(e));
-  // Hide $draft cards while the inline reply or edit-draft composer is open:
-  // its autosave draft (in the Drafts mailbox) would otherwise render as a
-  // duplicate card above the composer. Forwarding does not edit that draft,
-  // so keep it visible.
+  // Hide $draft cards while replying so its autosave draft doesn't render as
+  // a duplicate card. When editing an existing draft inline, hide only that
+  // draft's card (and its latest autosaved replacement id), leaving any other
+  // drafts in the thread visible. Forwarding does not edit any draft.
   const regularEmails = getVisibleThreadEmails(allRegularEmails, {
-    hideDrafts: editingDraft !== null || (replyState !== null && replyState.mode !== 'forward'),
+    hideDrafts: replyState !== null && replyState.mode !== 'forward',
+    hideDraftIds: editingDraft ? [editingDraft.snapshot.id, editingDraft.activeId] : undefined,
   });
   const latestNonDraft = [...allRegularEmails].reverse().find((e) => !e.keywords['$draft']);
   const latest = latestNonDraft ?? allRegularEmails[allRegularEmails.length - 1] ?? emails[emails.length - 1];
@@ -382,7 +383,7 @@ export function ThreadView({
                       }}
                       onEditDraft={(target) => {
                         setReplyState(null);
-                        setEditingDraft(target);
+                        setEditingDraft({ snapshot: target, activeId: target.id });
                       }}
                       onLoadFullBody={() => onLoadFullBody(email.id)}
                       onPreviewAttachment={onPreviewAttachment}
@@ -442,10 +443,10 @@ export function ThreadView({
               <div className="px-4 sm:px-5 pt-4">
                 {editingDraft ? (
                   (() => {
-                    const init = buildDraftInitials(editingDraft);
+                    const init = buildDraftInitials(editingDraft.snapshot);
                     return (
                       <ComposerForm
-                        key={`edit-draft-${editingDraft.id}`}
+                        key={`edit-draft-${editingDraft.snapshot.id}`}
                         config={config}
                         client={client}
                         knownContacts={knownContacts}
@@ -454,13 +455,23 @@ export function ThreadView({
                         initialSubject={init.subject}
                         initialBody={init.body}
                         initialAttachments={init.attachments}
-                        replyToEmail={findThreadingParent(editingDraft, allRegularEmails)}
-                        replaceDraftId={editingDraft.id}
-                        draftKey={`draft-${editingDraft.id}`}
+                        replyToEmail={findThreadingParent(editingDraft.snapshot, allRegularEmails)}
+                        replaceDraftId={editingDraft.snapshot.id}
+                        draftKey={`draft-${editingDraft.snapshot.id}`}
                         skipRestoreDraft
                         autoFocusBody
                         onSend={onSend}
-                        onSaveDraft={onSaveDraft}
+                        onSaveDraft={
+                          onSaveDraft
+                            ? async (payload) => {
+                                const savedId = await onSaveDraft(payload);
+                                if (savedId) {
+                                  setEditingDraft((prev) => (prev ? { ...prev, activeId: savedId } : null));
+                                }
+                                return savedId;
+                              }
+                            : undefined
+                        }
                         onDiscardDraft={onDiscardDraft}
                         onCancel={() => setEditingDraft(null)}
                       />

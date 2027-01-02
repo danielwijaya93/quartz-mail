@@ -51,6 +51,27 @@ describe('getVisibleThreadEmails (hide autosaved draft while inline composing)',
     ]);
   });
 
+  it('scopes draft hiding to hideDraftIds when hideDrafts is false', () => {
+    const multiDraftThread = [
+      email('inbound-1'),
+      email('draft-a', { $draft: true }),
+      email('draft-b', { $draft: true }),
+    ];
+    expect(
+      getVisibleThreadEmails(multiDraftThread, {
+        hideDrafts: false,
+        hideDraftIds: ['draft-a'],
+      }).map((e) => e.id),
+    ).toEqual(['inbound-1', 'draft-b']);
+
+    expect(
+      getVisibleThreadEmails(multiDraftThread, {
+        hideDrafts: false,
+        hideDraftIds: ['draft-a', 'draft-a-replaced', 'inbound-1'],
+      }).map((e) => e.id),
+    ).toEqual(['inbound-1', 'draft-b']);
+  });
+
   it('does not mutate the source list and handles empty threads', () => {
     const copy = [...thread];
     getVisibleThreadEmails(thread, { hideDrafts: true });

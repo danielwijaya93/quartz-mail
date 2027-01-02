@@ -147,14 +147,30 @@ export function buildDraftInitials(email: EmailFull): DraftInitials {
 /**
  * Resolve the in-thread parent of a reply-origin draft so editing it keeps
  * its threading headers. Returns undefined for standalone drafts (no
- * inReplyTo) or when the parent is not among the loaded emails.
+ * inReplyTo). When the parent is not among the loaded emails, returns a
+ * synthetic header-only fallback preserving draft.inReplyTo / draft.references.
  */
 export function findThreadingParent(draft: EmailFull, emails: readonly EmailFull[]): EmailFull | undefined {
   const parentId = draft.inReplyTo?.[0] ? stripAngleBrackets(draft.inReplyTo[0]) : '';
   if (!parentId) return undefined;
-  return emails.find(
+  const found = emails.find(
     (e) => e.id !== draft.id && (e.messageId ?? []).some((mid) => stripAngleBrackets(mid) === parentId),
   );
+  if (found) return found;
+  const refs = (draft.references ?? []).map(stripAngleBrackets).filter(Boolean);
+  // buildThreadingHeaders appends parentId if absent, so exclude it here to avoid duplicating or reordering.
+  const priorRefs = refs.filter((r) => r !== parentId);
+  return {
+    id: '',
+    threadId: draft.threadId,
+    mailboxIds: {},
+    keywords: {},
+    receivedAt: draft.receivedAt,
+    preview: '',
+    hasAttachment: false,
+    messageId: [parentId],
+    ...(priorRefs.length > 0 ? { references: priorRefs } : {}),
+  };
 }
 
 export function stripHtmlToText(html: string): string {

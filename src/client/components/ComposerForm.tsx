@@ -37,6 +37,22 @@ interface ComposerFormProps {
   closeSignal?: number;
 }
 
+export function computeDraftSig(state: {
+  to: readonly EmailAddress[];
+  cc: readonly EmailAddress[];
+  subject: string;
+  body: string;
+  attachments: readonly UploadedAttachment[];
+}): string {
+  return JSON.stringify({
+    to: state.to,
+    cc: state.cc,
+    subject: state.subject.trim(),
+    body: state.body,
+    attIds: state.attachments.map((a) => a.blobId),
+  });
+}
+
 function normalizeInitialRecipients(
   input: EmailAddress[] | string | undefined,
   config: ClientConfig,
@@ -141,7 +157,13 @@ export function ComposerForm({
 
   // Debounced auto-save draft to localStorage + server Drafts mailbox so both
   // standalone compositions and inline replies appear in Drafts across devices.
-  const lastServerSigRef = useRef<string>('');
+  const savingDraftRef = useRef(false);
+  const closedViaHandlerRef = useRef(false);
+  const initialSigRef = useRef<string | null>(null);
+  if (initialSigRef.current === null) {
+    initialSigRef.current = computeDraftSig({ to: toList, cc: ccList, subject, body, attachments });
+  }
+  const lastServerSigRef = useRef<string>(initialSigRef.current);
   const latestDraftStateRef = useRef({
     toList,
     ccList,
@@ -164,20 +186,25 @@ export function ComposerForm({
   };
 
   useEffect(() => {
-    if (!draftKey) return;
+    if (!draftKey || skipRestoreDraft) return;
     const timer = setTimeout(() => {
       saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body, serverDraftId: serverDraftIdRef.current });
     }, 500);
     return () => clearTimeout(timer);
-  }, [body, ccList, draftKey, subject, toList, serverDraftId]);
+  }, [body, ccList, draftKey, skipRestoreDraft, subject, toList, serverDraftId]);
 
   useEffect(() => {
     if (!onSaveDraft) return;
     if (sending || uploading || (!body.trim() && attachments.length === 0)) return;
-    const sig = JSON.stringify({ toList, ccList, subject, body, attIds: attachments.map((a) => a.blobId) });
+    const sig = computeDraftSig({ to: toList, cc: ccList, subject, body, attachments });
     if (sig === lastServerSigRef.current) return;
     const timer = setTimeout(async () => {
-      if (savingDraftRef.current || latestDraftStateRef.current.sending || latestDraftStateRef.current.discarded) {
+      if (
+        savingDraftRef.current ||
+        closedViaHandlerRef.current ||
+        latestDraftStateRef.current.sending ||
+        latestDraftStateRef.current.discarded
+      ) {
         return;
       }
       savingDraftRef.current = true;
@@ -195,7 +222,7 @@ export function ComposerForm({
         if (savedId) {
           serverDraftIdRef.current = savedId;
           setServerDraftId(savedId);
-          if (draftKey) {
+          if (draftKey && !skipRestoreDraft) {
             saveDraftToStorage(draftKey, { to: toList, cc: ccList, subject, body, serverDraftId: savedId });
           }
         }
@@ -206,21 +233,33 @@ export function ComposerForm({
       }
     }, 2000);
     return () => clearTimeout(timer);
-  }, [attachments, body, ccList, draftKey, onSaveDraft, replyToEmail, sending, subject, toList, uploading]);
+  }, [
+    attachments,
+    body,
+    ccList,
+    draftKey,
+    onSaveDraft,
+    replyToEmail,
+    sending,
+    skipRestoreDraft,
+    subject,
+    toList,
+    uploading,
+  ]);
 
   // Flush any unsaved reply draft to the server Drafts mailbox if the user navigates away.
   useEffect(() => {
     return () => {
-      if (!onSaveDraft) return;
+      if (!onSaveDraft || closedViaHandlerRef.current) return;
       const st = latestDraftStateRef.current;
       if (st.sending || st.uploading || st.discarded || savingDraftRef.current) return;
       if (!st.body.trim() && st.attachments.length === 0) return;
-      const sig = JSON.stringify({
-        toList: st.toList,
-        ccList: st.ccList,
+      const sig = computeDraftSig({
+        to: st.toList,
+        cc: st.ccList,
         subject: st.subject,
         body: st.body,
-        attIds: st.attachments.map((a) => a.blobId),
+        attachments: st.attachments,
       });
       if (sig === lastServerSigRef.current) return;
       void onSaveDraft({
@@ -255,8 +294,15 @@ export function ComposerForm({
   }, [body, previewMode]);
 
   const hasUnsavedContent = useMemo(() => {
-    return body.trim().length > 0 && body.trim() !== initialBody.trim();
-  }, [body, initialBody]);
+    const hasContent =
+      toList.length > 0 ||
+      ccList.length > 0 ||
+      subject.trim().length > 0 ||
+      body.trim().length > 0 ||
+      attachments.length > 0;
+    if (!hasContent) return false;
+    return computeDraftSig({ to: toList, cc: ccList, subject, body, attachments }) !== initialSigRef.current;
+  }, [attachments, body, ccList, subject, toList]);
 
   const handleUploadFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files);
@@ -309,6 +355,7 @@ export function ComposerForm({
       });
       if (draftKey) clearSavedDraft(draftKey);
       latestDraftStateRef.current.discarded = true;
+      closedViaHandlerRef.current = true;
       onCancel();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send message');
@@ -324,14 +371,13 @@ export function ComposerForm({
     }
     if (draftKey) clearSavedDraft(draftKey);
     latestDraftStateRef.current.discarded = true;
+    closedViaHandlerRef.current = true;
     const existingDraftId = serverDraftIdRef.current;
     if (existingDraftId && onDiscardDraft) {
       void onDiscardDraft(existingDraftId).catch(() => {});
     }
     onCancel();
   };
-
-  const savingDraftRef = useRef(false);
 
   // Close (modal X): flush localStorage immediately (the debounce timer would
   // lose the last <500ms of typing on unmount), then persist/update the
@@ -351,6 +397,8 @@ export function ComposerForm({
         finalTo.length === 0 && finalCc.length === 0 && !subject.trim() && !body.trim() && attachments.length === 0;
       if (isEmpty) {
         if (draftKey) clearSavedDraft(draftKey);
+        latestDraftStateRef.current.discarded = true;
+        closedViaHandlerRef.current = true;
         const existingDraftId = serverDraftIdRef.current;
         if (existingDraftId && onDiscardDraft) {
           try {
@@ -362,7 +410,7 @@ export function ComposerForm({
         onCancel();
         return;
       }
-      if (draftKey) {
+      if (draftKey && !skipRestoreDraft) {
         saveDraftToStorage(draftKey, {
           to: finalTo,
           cc: finalCc,
@@ -371,7 +419,8 @@ export function ComposerForm({
           serverDraftId: serverDraftIdRef.current,
         });
       }
-      if (onSaveDraft) {
+      const sig = computeDraftSig({ to: finalTo, cc: finalCc, subject, body, attachments });
+      if (onSaveDraft && sig !== lastServerSigRef.current) {
         try {
           const savedId = await onSaveDraft({
             to: finalTo,
@@ -382,10 +431,11 @@ export function ComposerForm({
             replyToEmail,
             replaceDraftId: serverDraftIdRef.current,
           });
+          lastServerSigRef.current = sig;
           if (savedId) {
             serverDraftIdRef.current = savedId;
             setServerDraftId(savedId);
-            if (draftKey) {
+            if (draftKey && !skipRestoreDraft) {
               saveDraftToStorage(draftKey, { to: finalTo, cc: finalCc, subject, body, serverDraftId: savedId });
             }
           }
@@ -394,6 +444,7 @@ export function ComposerForm({
           // close or send. Closing anyway beats trapping the composer open.
         }
       }
+      closedViaHandlerRef.current = true;
       onCancel();
     } finally {
       savingDraftRef.current = false;

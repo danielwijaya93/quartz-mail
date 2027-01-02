@@ -196,7 +196,7 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
     expect(buildDraftInitials({ ...base, attachments: [] }).body).toBe('Preview fallback');
   });
 
-  it('resolves a reply-origin draft parent for threading, and none for standalone drafts', () => {
+  it('resolves a reply-origin draft parent for threading, preserves headers when absent, and returns none for standalone drafts', () => {
     const parent: EmailFull = {
       id: 'e-parent',
       threadId: 't1',
@@ -212,13 +212,21 @@ describe('JMAP threading & RFC 8621 draft->submission flow', () => {
       id: 'd-reply',
       keywords: { $draft: true },
       messageId: ['<draft@example.internal>'],
-      inReplyTo: ['parent@example.internal'],
+      inReplyTo: ['<parent@example.internal>'],
+      references: ['<root@example.internal>', '<parent@example.internal>'],
     };
-    const standalone: EmailFull = { ...replyDraft, id: 'd-new', inReplyTo: null };
+    const standalone: EmailFull = { ...replyDraft, id: 'd-new', inReplyTo: null, references: null };
 
     expect(findThreadingParent(replyDraft, [parent, replyDraft])?.id).toBe('e-parent');
     expect(findThreadingParent(standalone, [parent, standalone])).toBeUndefined();
-    expect(findThreadingParent(replyDraft, [replyDraft])).toBeUndefined();
+
+    const fallback = findThreadingParent(replyDraft, [replyDraft]);
+    expect(fallback).toBeDefined();
+    expect(fallback?.id).toBe('');
+    expect(buildThreadingHeaders(fallback)).toEqual({
+      inReplyTo: ['parent@example.internal'],
+      references: ['root@example.internal', 'parent@example.internal'],
+    });
   });
 
   it('creates draft in drafts mailbox and moves to sent via onSuccessUpdateEmail', () => {
