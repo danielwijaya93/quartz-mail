@@ -14,7 +14,6 @@ interface ComposeModalProps {
   initialSubject?: string;
   initialBody?: string;
   initialAttachments?: UploadedAttachment[];
-  replaceDraftId?: string;
   draftKey?: string;
   skipRestoreDraft?: boolean;
   config: ClientConfig;
@@ -33,7 +32,6 @@ export function ComposeModal({
   initialSubject,
   initialBody,
   initialAttachments,
-  replaceDraftId,
   draftKey,
   skipRestoreDraft = false,
   config,
@@ -53,7 +51,7 @@ export function ComposeModal({
 
   const panel = (
     <div
-      aria-label={replaceDraftId ? 'Edit Draft' : 'New Message'}
+      aria-label="New Message"
       className={`flex flex-col shadow-2xl border-[var(--border)] bg-[var(--surface)] overflow-hidden transition-all ${
         expanded
           ? 'fixed inset-0 sm:static sm:w-[min(1040px,92vw)] sm:h-[min(780px,86vh)] sm:rounded-xl sm:border'
@@ -62,7 +60,7 @@ export function ComposeModal({
     >
       <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--surface-hover)] border-b border-[var(--border)] shrink-0">
         <span className="text-sm font-semibold text-[var(--fg)]">
-          {replaceDraftId ? 'Edit Draft' : 'New Message'}
+          New Message
         </span>
         <div className="flex items-center gap-1">
           <button
@@ -87,7 +85,7 @@ export function ComposeModal({
       </div>
 
       <ComposerForm
-        key={replaceDraftId || effectiveDraftKey}
+        key={effectiveDraftKey}
         config={config}
         client={client}
         knownContacts={knownContacts}
@@ -96,7 +94,6 @@ export function ComposeModal({
         initialSubject={initialSubject}
         initialBody={initialBody}
         initialAttachments={initialAttachments}
-        replaceDraftId={replaceDraftId}
         draftKey={effectiveDraftKey}
         skipRestoreDraft={skipRestoreDraft}
         borderless

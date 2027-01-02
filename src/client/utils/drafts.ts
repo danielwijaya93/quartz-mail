@@ -80,12 +80,18 @@ export function saveDraftToStorage(key: string, draft: Omit<SavedDraft, 'updated
  * cards while composing — render-only: the draft stays in the Drafts mailbox
  * and reappears here once the composer closes (with its Edit-draft action).
  */
-export function getVisibleThreadEmails<T extends { keywords: Record<string, boolean> }>(
+export function getVisibleThreadEmails<T extends { id: string; keywords: Record<string, boolean> }>(
   emails: readonly T[],
-  options: { hideDrafts: boolean },
+  options: { hideDrafts: boolean; hideDraftIds?: readonly string[] },
 ): T[] {
-  if (!options.hideDrafts) return [...emails];
-  return emails.filter((e) => !e.keywords['$draft']);
+  if (options.hideDrafts) {
+    return emails.filter((e) => !e.keywords['$draft']);
+  }
+  if (options.hideDraftIds && options.hideDraftIds.length > 0) {
+    const hidden = new Set(options.hideDraftIds);
+    return emails.filter((e) => !(e.keywords['$draft'] && hidden.has(e.id)));
+  }
+  return [...emails];
 }
 
 export function clearSavedDraft(key: string): void {

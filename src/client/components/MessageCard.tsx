@@ -5,9 +5,9 @@ import {
   Copy,
   Download,
   Eye,
-  FileEdit,
   Image as ImageIcon,
   Paperclip,
+  Pencil,
   Reply,
   Star,
   Sun,
@@ -95,6 +95,9 @@ export const MessageCard = memo(function MessageCard({
   const htmlValue = htmlPartId ? email.bodyValues?.[htmlPartId] : undefined;
   const textValue = textPartId ? email.bodyValues?.[textPartId] : undefined;
   const isTruncated = Boolean(htmlValue?.isTruncated || textValue?.isTruncated);
+  const hasBodyParts = Boolean(textPartId || htmlPartId);
+  const bodyLoaded = !hasBodyParts || Boolean(textValue || htmlValue);
+  const canEditDraft = Boolean(isDraft && onEditDraft && !loadingBody && bodyLoaded);
 
   // Skip DOMPurify / HTML sanitization / quote splitting entirely when collapsed
   const cidMap = useMemo(() => {
@@ -160,6 +163,26 @@ export const MessageCard = memo(function MessageCard({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [expanded, onNotify, preparedHtml]);
+
+  // Drafts edit in place: clicking or activating the expanded body opens the
+  // inline composer in the thread once the body has finished loading.
+  // Buttons keep their own actions (handler bails); links edit on click.
+  const handleDraftBodyClick = (e: React.MouseEvent) => {
+    if (!canEditDraft || !onEditDraft) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button')) return;
+    if (target.closest('a')) e.preventDefault();
+    onEditDraft(email);
+  };
+
+  const handleDraftBodyKeyDown = (e: React.KeyboardEvent) => {
+    if (!canEditDraft || !onEditDraft) return;
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, a, input, textarea, select')) return;
+    e.preventDefault();
+    onEditDraft(email);
+  };
 
   const handleCopyMessageText = () => {
     const raw = textValue?.value?.trim()
@@ -262,16 +285,6 @@ export const MessageCard = memo(function MessageCard({
                 {formatFullDateTime(email.receivedAt)}
               </span>
               <span className="mr-1 sm:hidden tabular-nums">{formatListTime(email.receivedAt)}</span>
-              {isDraft && onEditDraft && (
-                <button
-                  type="button"
-                  onClick={() => onEditDraft(email)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--accent-bg)] text-[var(--accent)] font-medium hover:brightness-95 cursor-pointer mr-1"
-                >
-                  <FileEdit className="w-3.5 h-3.5" />
-                  Edit draft
-                </button>
-              )}
               <button
                 type="button"
                 onClick={handleCopyMessageText}
@@ -299,6 +312,18 @@ export const MessageCard = memo(function MessageCard({
               >
                 <Star className={`w-4 h-4 ${isStarred ? 'fill-amber-400 text-amber-400' : ''}`} />
               </button>
+              {isDraft && onEditDraft && (
+                <button
+                  type="button"
+                  disabled={!canEditDraft}
+                  onClick={() => onEditDraft(email)}
+                  title={canEditDraft ? 'Edit draft' : 'Loading draft…'}
+                  aria-label="Edit draft"
+                  className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onReply(email)}
@@ -343,8 +368,21 @@ export const MessageCard = memo(function MessageCard({
         </div>
       )}
 
-      {/* Body */}
+      {/* Body — drafts: click or press Enter/Space to edit inline */}
       <div className="mt-4 ml-0 sm:ml-12">
+        <div
+          role={canEditDraft ? 'button' : undefined}
+          tabIndex={canEditDraft ? 0 : undefined}
+          aria-label={canEditDraft ? 'Edit draft' : undefined}
+          onClick={canEditDraft ? handleDraftBodyClick : undefined}
+          onKeyDown={canEditDraft ? handleDraftBodyKeyDown : undefined}
+          title={canEditDraft ? 'Click to edit draft' : undefined}
+          className={
+            canEditDraft
+              ? 'cursor-text rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]'
+              : ''
+          }
+        >
         {loadingBody ? (
           <div className="py-4 text-sm text-[var(--fg-muted)]">Loading message…</div>
         ) : preparedHtml ? (
@@ -354,7 +392,12 @@ export const MessageCard = memo(function MessageCard({
               title={`Message from ${sender.shorthand}`}
               sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
               srcDoc={preparedHtml.srcDoc}
-              style={{ width: '100%', height: `${iframeHeight}px`, border: 0, display: 'block' }}
+              style={{
+                width: '100%',
+                height: `${iframeHeight}px`,
+                border: 0,
+                display: 'block',
+              }}
             />
             {htmlSplit?.quoted && (
               <button
@@ -391,6 +434,7 @@ export const MessageCard = memo(function MessageCard({
         ) : (
           <div className="text-sm text-[var(--fg-muted)] italic">{email.preview || '(empty message)'}</div>
         )}
+        </div>
 
         {isTruncated && (
           <div className="mt-3 text-xs text-[var(--fg-muted)]">
@@ -407,7 +451,10 @@ export const MessageCard = memo(function MessageCard({
 
         {/* Attachments */}
         {visibleAttachments.length > 0 && (
-          <div className="mt-4 pt-3 border-t border-[var(--border)] flex flex-wrap gap-2">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-4 pt-3 border-t border-[var(--border)] flex flex-wrap gap-2"
+          >
             {visibleAttachments.map((att, idx) => {
               const name = att.name || `attachment-${idx + 1}`;
               const downloadHref = client.buildDownloadUrl(att.blobId!, name, att.type, true);

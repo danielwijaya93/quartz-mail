@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, BellOff, Keyboard, Menu, Search, X } from 'lucide-react';
-import type { EmailAddress, EmailBodyPart, EmailFull } from '../shared/jmap-types.js';
+import type { EmailAddress, EmailBodyPart } from '../shared/jmap-types.js';
 import { WORKFLOW_STATUS_META } from '../shared/workflow.js';
-import { stripHtmlToText, type UploadedAttachment } from './jmap/compose.js';
+import type { UploadedAttachment } from './jmap/compose.js';
 import { useMailApp } from './state/useMailApp.js';
 import { newComposeDraftKey } from './utils/drafts.js';
 import { resolveDisplayContact } from './utils/contacts.js';
@@ -41,7 +41,6 @@ interface ComposeDraftInit {
   subject?: string;
   body?: string;
   attachments?: UploadedAttachment[];
-  replaceDraftId?: string;
   draftKey?: string;
   skipRestoreDraft?: boolean;
 }
@@ -171,37 +170,6 @@ export function App() {
     setSearchInput('');
     app.runSearch('');
   }, [app]);
-
-  const handleEditDraft = useCallback((email: EmailFull) => {
-    const textPartId = email.textBody?.[0]?.partId ?? null;
-    const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
-    const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
-    const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
-    const body = textVal?.trim()
-      ? textVal
-      : htmlVal?.trim()
-        ? stripHtmlToText(htmlVal)
-        : email.preview || '';
-    const attachments: UploadedAttachment[] = (email.attachments ?? [])
-      .filter((att): att is typeof att & { blobId: string } => Boolean(att.blobId))
-      .map((att) => ({
-        blobId: att.blobId,
-        name: att.name || 'attachment',
-        type: att.type || 'application/octet-stream',
-        size: att.size,
-      }));
-    setComposeInit({
-      to: email.to ?? [],
-      cc: email.cc ?? [],
-      subject: email.subject?.trim() || '',
-      body,
-      attachments,
-      replaceDraftId: email.id,
-      draftKey: `draft-${email.id}`,
-      skipRestoreDraft: true,
-    });
-    setComposeOpen(true);
-  }, []);
 
   const knownContacts = useMemo<EmailAddress[]>(() => {
     const seen = new Set<string>();
@@ -569,7 +537,6 @@ export function App() {
               onToggleStarMessage={app.toggleStarMessage}
               onClearWorkflowStatus={() => app.setThreadWorkflowStatus(app.activeThreadId!, null)}
               onLoadFullBody={app.loadFullMessageBody}
-              onEditDraft={handleEditDraft}
               onSend={app.handleSendEmail}
               onSaveDraft={app.handleSaveDraft}
               onDiscardDraft={app.handleDiscardDraft}
@@ -622,7 +589,6 @@ export function App() {
             initialSubject={composeInit.subject}
             initialBody={composeInit.body}
             initialAttachments={composeInit.attachments}
-            replaceDraftId={composeInit.replaceDraftId}
             draftKey={composeInit.draftKey}
             skipRestoreDraft={composeInit.skipRestoreDraft}
             config={app.config}

@@ -104,6 +104,75 @@ export function computeReplyRecipients(
   return { to, cc };
 }
 
+export interface DraftInitials {
+  to: EmailAddress[];
+  cc: EmailAddress[];
+  subject: string;
+  body: string;
+  attachments: UploadedAttachment[];
+}
+
+/**
+ * Initial values for editing an existing server-side $draft in place.
+ * Body preference mirrors the former modal path: plain text, else stripped
+ * HTML, else the preview snippet. Only blob-backed attachments carry over.
+ */
+export function buildDraftInitials(email: EmailFull): DraftInitials {
+  const textPartId = email.textBody?.[0]?.partId ?? null;
+  const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
+  const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
+  const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
+  const body = textVal?.trim()
+    ? textVal
+    : htmlVal?.trim()
+      ? stripHtmlToText(htmlVal)
+      : email.preview || '';
+  const attachments: UploadedAttachment[] = (email.attachments ?? [])
+    .filter((att): att is typeof att & { blobId: string } => Boolean(att.blobId))
+    .map((att) => ({
+      blobId: att.blobId,
+      name: att.name || 'attachment',
+      type: att.type || 'application/octet-stream',
+      size: att.size,
+    }));
+  return {
+    to: email.to ?? [],
+    cc: email.cc ?? [],
+    subject: email.subject?.trim() || '',
+    body,
+    attachments,
+  };
+}
+
+/**
+ * Resolve the in-thread parent of a reply-origin draft so editing it keeps
+ * its threading headers. Returns undefined for standalone drafts (no
+ * inReplyTo). When the parent is not among the loaded emails, returns a
+ * synthetic header-only fallback preserving draft.inReplyTo / draft.references.
+ */
+export function findThreadingParent(draft: EmailFull, emails: readonly EmailFull[]): EmailFull | undefined {
+  const parentId = draft.inReplyTo?.[0] ? stripAngleBrackets(draft.inReplyTo[0]) : '';
+  if (!parentId) return undefined;
+  const found = emails.find(
+    (e) => e.id !== draft.id && (e.messageId ?? []).some((mid) => stripAngleBrackets(mid) === parentId),
+  );
+  if (found) return found;
+  const refs = (draft.references ?? []).map(stripAngleBrackets).filter(Boolean);
+  // buildThreadingHeaders appends parentId if absent, so exclude it here to avoid duplicating or reordering.
+  const priorRefs = refs.filter((r) => r !== parentId);
+  return {
+    id: '',
+    threadId: draft.threadId,
+    mailboxIds: {},
+    keywords: {},
+    receivedAt: draft.receivedAt,
+    preview: '',
+    hasAttachment: false,
+    messageId: [parentId],
+    ...(priorRefs.length > 0 ? { references: priorRefs } : {}),
+  };
+}
+
 export function stripHtmlToText(html: string): string {
   return html
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
