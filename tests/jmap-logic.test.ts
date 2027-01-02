@@ -20,7 +20,7 @@ import {
   parseRecipientList,
   resolveDisplayContact,
 } from '../src/client/utils/contacts.js';
-import { cleanPreviewSnippet, formatListTime, linkifyPlainText } from '../src/client/utils/format.js';
+import { cleanPreviewSnippet, formatFullDateTime, formatListTime, linkifyPlainText } from '../src/client/utils/format.js';
 import { LruCache } from '../src/client/utils/lru.js';
 import { splitHtmlQuotes, splitPlainTextQuotes } from '../src/client/utils/quotes.js';
 import { decodeHashRoute, encodeHashRoute } from '../src/client/utils/routing.js';
@@ -485,6 +485,68 @@ describe('Conservative quoted-text splitting', () => {
     expect(split.quoted).toContain('Previous message');
   });
 
+  it('does not falsely collapse structured plain-text logs on bare From: lines', () => {
+    const log = [
+      'Report:',
+      'From: worker-1@example.internal',
+      'Status: ok',
+      'From: worker-2@example.internal',
+      'Status: ok',
+    ].join('\n');
+    expect(splitPlainTextQuotes(log)).toEqual({ main: log, quoted: null });
+
+    const logWithLateQuote = [
+      'Report:',
+      'From: worker-1@example.internal',
+      'Line A: ok',
+      'From: worker-2@example.internal',
+      'Line B: ok',
+      '> trailing quote 1',
+      '> trailing quote 2',
+    ].join('\n');
+    const splitLate = splitPlainTextQuotes(logWithLateQuote);
+    expect(splitLate.main).toContain('From: worker-1@example.internal');
+    expect(splitLate.main).toContain('Line B: ok');
+    expect(splitLate.quoted).toBe('> trailing quote 1\n> trailing quote 2');
+  });
+
+  it('splits From: reply blocks with matching header or immediate quote context', () => {
+    const withHeaders = [
+      'Got it.',
+      '',
+      'From: Alice <alice@example.com>',
+      'Sent: Mon, Dec 28, 2026 10:00 AM',
+      '> Earlier message',
+    ].join('\n');
+    const splitHeaders = splitPlainTextQuotes(withHeaders);
+    expect(splitHeaders.main).toBe('Got it.');
+    expect(splitHeaders.quoted).toContain('From: Alice <alice@example.com>');
+
+    const withDirectQuote = [
+      'Agreed.',
+      '',
+      'From: Alice <alice@example.com>',
+      '> Earlier message',
+    ].join('\n');
+    const splitDirect = splitPlainTextQuotes(withDirectQuote);
+    expect(splitDirect.main).toBe('Agreed.');
+    expect(splitDirect.quoted).toContain('> Earlier message');
+
+    const withOriginalMarker = 'Reply\n\n-----Original Message-----\nOld body';
+    const splitOrig = splitPlainTextQuotes(withOriginalMarker);
+    expect(splitOrig.main).toBe('Reply');
+    expect(splitOrig.quoted).toContain('Original Message');
+  });
+
+  it('handles 5,000-line plain-text logs with bare From: lines without false collapse', () => {
+    const largeLog = Array.from({ length: 5000 }, (_, i) =>
+      i % 2 === 0 ? `From: worker-${i}@example.internal` : `Log entry ${i}: ok`,
+    ).join('\n');
+    const split = splitPlainTextQuotes(largeLog);
+    expect(split.quoted).toBeNull();
+    expect(split.main.length).toBe(largeLog.length);
+  });
+
   it('strips raw markdown punctuation from preview snippets', () => {
     expect(cleanPreviewSnippet('## Done — **Bottom line:** renamed `~/quartz` |---|---| ok')).toBe(
       'Done — Bottom line: renamed ~/quartz ok',
@@ -658,6 +720,37 @@ describe('Wave 3 search, routing, agent inbox & formatting helpers', () => {
     expect(formatListTime('2026-12-26T11:59:30Z', now)).toBe('just now');
     expect(formatListTime('2026-12-26T11:55:00Z', now)).toBe('5m ago');
     expect(formatListTime('2026-12-26T09:30:00Z', now)).toBe('2h ago');
+    expect(formatListTime('not-a-date', now)).toBe('');
+
+    const earlierSameDay = new Date(now.getTime() - 8 * 60 * 60_000);
+    const sameDayIso = earlierSameDay.toISOString();
+    expect(formatListTime(sameDayIso, now)).toBe(
+      new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(earlierSameDay),
+    );
+
+    const sameYearIso = '2026-03-15T12:00:00Z';
+    expect(formatListTime(sameYearIso, now)).toBe(
+      new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(sameYearIso)),
+    );
+
+    const prevYearIso = '2025-11-01T12:00:00Z';
+    expect(formatListTime(prevYearIso, now)).toBe(
+      new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' }).format(
+        new Date(prevYearIso),
+      ),
+    );
+
+    expect(formatFullDateTime('not-a-date')).toBe('');
+    expect(formatFullDateTime(prevYearIso)).toBe(
+      new Intl.DateTimeFormat(undefined, {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(new Date(prevYearIso)),
+    );
 
     const segments = linkifyPlainText('Check https://example.com/path_(1), and http://test.dev/ok.');
     expect(segments).toEqual([

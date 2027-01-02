@@ -6,7 +6,7 @@ import {
   Loader2,
   ShieldAlert,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ClientConfig } from '../../shared/config-types.js';
 import type { EmailFull } from '../../shared/jmap-types.js';
 import { type ProgressStep, parseProgressDraftBody } from '../../shared/progress.js';
@@ -27,15 +27,10 @@ const MAX_COLLAPSED_STEPS = 5;
 // done/total fraction, because the total is discovered, not planned.)
 const EARLIER_STEPS_RE = /^Completed (\d+) earlier step\(s\)$/;
 
-function extractPlainText(email: EmailFull): string {
-  const textPartId = email.textBody?.[0]?.partId ?? null;
-  const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
-  const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
-  if (textVal?.trim()) return textVal;
-  const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
-  if (htmlVal?.trim()) return stripHtmlToText(htmlVal);
-  return email.preview || '';
-}
+const EXPIRY_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+});
 
 function formatRemaining(ms: number): string {
   if (ms <= 0) return 'Expired';
@@ -46,6 +41,29 @@ function formatRemaining(ms: number): string {
   if (h > 0) return `in ${h}h ${m}m`;
   if (m > 0) return `in ${m}m ${String(s).padStart(2, '0')}s`;
   return `in ${s}s`;
+}
+
+function ApprovalExpiryBadge({ expiresAtMs }: { expiresAtMs: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const current = Date.now();
+    setNow(current);
+    if (current >= expiresAtMs) return;
+    const timer = setInterval(() => {
+      const next = Date.now();
+      setNow(next);
+      if (next >= expiresAtMs) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [expiresAtMs]);
+
+  const expiryTime = useMemo(() => EXPIRY_TIME_FMT.format(new Date(expiresAtMs)), [expiresAtMs]);
+
+  return (
+    <span className="mt-2 inline-flex text-[11px] font-semibold rounded-full border border-rose-500/30 bg-[var(--surface)] text-rose-600 px-2 py-0.5 tabular-nums">
+      Expires {expiryTime} · {formatRemaining(expiresAtMs - now)}
+    </span>
+  );
 }
 
 // Deep-link the sudo page with an intent hint (?action=approve|deny). The
@@ -96,8 +114,16 @@ export function ProgressDraftCard({
   expanded = false,
   onToggleExpanded,
 }: ProgressDraftCardProps) {
-  const rawBody = extractPlainText(email);
-  const parsed = parseProgressDraftBody(rawBody);
+  const textPartId = email.textBody?.[0]?.partId ?? null;
+  const htmlPartId = email.htmlBody?.[0]?.partId ?? null;
+  const textVal = textPartId ? email.bodyValues?.[textPartId]?.value : undefined;
+  const htmlVal = htmlPartId ? email.bodyValues?.[htmlPartId]?.value : undefined;
+  const rawBody = useMemo(() => {
+    if (textVal?.trim()) return textVal;
+    if (htmlVal?.trim()) return stripHtmlToText(htmlVal);
+    return email.preview || '';
+  }, [textVal, htmlVal, email.preview]);
+  const parsed = useMemo(() => parseProgressDraftBody(rawBody), [rawBody]);
   const senderContact = resolveDisplayContact(email.from?.[0], config);
   const agentLabel = parsed.agentName || senderContact.shorthand || 'Agent';
 
@@ -136,12 +162,6 @@ export function ProgressDraftCard({
 
   const expiresAtMs = parsed.approval?.expiresAt ? Date.parse(parsed.approval.expiresAt) : Number.NaN;
   const hasExpiry = Number.isFinite(expiresAtMs);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!hasExpiry) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [hasExpiry]);
 
   return (
     <section
@@ -281,16 +301,7 @@ export function ProgressDraftCard({
                         {parsed.approval.reason}
                       </p>
                     )}
-                    {hasExpiry && (
-                      <span className="mt-2 inline-flex text-[11px] font-semibold rounded-full border border-rose-500/30 bg-[var(--surface)] text-rose-600 px-2 py-0.5 tabular-nums">
-                        Expires{' '}
-                        {new Date(expiresAtMs).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}{' '}
-                        · {formatRemaining(expiresAtMs - now)}
-                      </span>
-                    )}
+                    {hasExpiry && <ApprovalExpiryBadge expiresAtMs={expiresAtMs} />}
                   </div>
                 </div>
                 <div className="flex gap-2 shrink-0 w-full sm:w-auto">

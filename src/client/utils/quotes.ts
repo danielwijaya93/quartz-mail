@@ -3,7 +3,20 @@ export interface SplitQuoteResult {
   quoted: string | null;
 }
 
-const PLAIN_QUOTE_HEADER_RE = /^(On .+ wrote:|-{2,}\s*Original Message\s*-{2,}|From:\s+.+)$/i;
+const ON_WROTE_RE = /^On .+ wrote:$/i;
+const ORIGINAL_MESSAGE_RE = /^-{2,}\s*Original Message\s*-{2,}$/i;
+const FROM_HEADER_RE = /^From:\s+.+$/i;
+const FOLLOW_UP_HEADER_RE = /^(Sent|Date|To|Cc|Subject):\s+.+$/i;
+
+function hasFromQuoteContext(lines: string[], fromIndex: number, lastQuotedIndex: number): boolean {
+  if (lastQuotedIndex <= fromIndex) return false;
+  for (let j = fromIndex + 1; j < lines.length; j++) {
+    const next = lines[j]!.trim();
+    if (next === '') continue;
+    return next.startsWith('>') || FOLLOW_UP_HEADER_RE.test(next);
+  }
+  return false;
+}
 
 /**
  * Splits a plain-text email into the new message and trailing quoted reply history.
@@ -12,18 +25,28 @@ const PLAIN_QUOTE_HEADER_RE = /^(On .+ wrote:|-{2,}\s*Original Message\s*-{2,}|F
 export function splitPlainTextQuotes(text: string): SplitQuoteResult {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
 
-  // 1. Look for "On ... wrote:" followed by quoted lines
+  // Single O(n) pass to locate the last `>`-quoted line so header checks stay O(n).
+  let lastQuotedIndex = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i]!.trim().startsWith('>')) {
+      lastQuotedIndex = i;
+      break;
+    }
+  }
+
+  // 1. Look for classic reply attribution headers followed by quoted lines
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
-    if (PLAIN_QUOTE_HEADER_RE.test(line)) {
-      const rest = lines.slice(i + 1);
-      const hasQuotedLines = rest.some((l) => l.trim().startsWith('>'));
-      if (hasQuotedLines || line.toLowerCase().includes('original message')) {
-        const main = lines.slice(0, i).join('\n').trimEnd();
-        const quoted = lines.slice(i).join('\n').trim();
-        if (main.length > 0 && quoted.length > 0) {
-          return { main, quoted };
-        }
+    const isSplitHeader =
+      ORIGINAL_MESSAGE_RE.test(line) ||
+      (ON_WROTE_RE.test(line) && lastQuotedIndex > i) ||
+      (FROM_HEADER_RE.test(line) && hasFromQuoteContext(lines, i, lastQuotedIndex));
+
+    if (isSplitHeader) {
+      const main = lines.slice(0, i).join('\n').trimEnd();
+      const quoted = lines.slice(i).join('\n').trim();
+      if (main.length > 0 && quoted.length > 0) {
+        return { main, quoted };
       }
     }
   }

@@ -1,5 +1,21 @@
 import { INLINE_MIME_ALLOWLIST, isAttachmentPreviewable, normalizeMimeType } from '../../shared/mime.js';
 
+const LIST_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const LIST_MONTH_DAY_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const LIST_MONTH_DAY_YEAR_FMT = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+const FULL_DATE_TIME_FMT = new Intl.DateTimeFormat(undefined, {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
 export function formatListTime(iso: string, now: Date = new Date()): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
@@ -22,25 +38,18 @@ export function formatListTime(iso: string, now: Date = new Date()): string {
   }
 
   if (sameDay) {
-    return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return LIST_TIME_FMT.format(date);
   }
   if (date.getFullYear() === now.getFullYear()) {
-    return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return LIST_MONTH_DAY_FMT.format(date);
   }
-  return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+  return LIST_MONTH_DAY_YEAR_FMT.format(date);
 }
 
 export function formatFullDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString([], {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+  return FULL_DATE_TIME_FMT.format(date);
 }
 
 export function formatFileSize(bytes: number): string {
