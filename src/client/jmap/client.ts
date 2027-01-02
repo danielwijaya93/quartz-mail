@@ -40,35 +40,9 @@ function isAbortError(err: unknown): boolean {
 
 export { isAbortError };
 
-function combineSignalWithTimeout(
-  signal: AbortSignal | undefined,
-  timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void } {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException(`JMAP request timed out after ${timeoutMs}ms`, 'TimeoutError'));
-  }, timeoutMs);
-
-  const onCallerAbort = () => {
-    controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
-  };
-
-  if (signal) {
-    if (signal.aborted) {
-      clearTimeout(timer);
-      controller.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-      return { signal: controller.signal, cleanup: () => {} };
-    }
-    signal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener('abort', onCallerAbort);
-    },
-  };
+function combineSignalWithTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
 export function applyMailboxDelta(
@@ -128,21 +102,15 @@ export class JmapClient {
     timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
     throwOnMethodError = true,
   ): Promise<JmapResponse> {
-    const { signal: effectiveSignal, cleanup } = combineSignalWithTimeout(signal, timeoutMs);
-    let res: Response;
-    try {
-      res = await fetch(this.session.apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ using, methodCalls }),
-        signal: effectiveSignal,
-      });
-    } finally {
-      cleanup();
-    }
+    const res = await fetch(this.session.apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ using, methodCalls }),
+      signal: combineSignalWithTimeout(signal, timeoutMs),
+    });
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');

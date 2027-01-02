@@ -8,7 +8,18 @@ export interface SanitizedEmailHtml {
 }
 
 const REMOTE_URL_RE = /^https?:\/\//i;
-const CSS_REMOTE_URL_RE = /url\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi;
+const REMOTE_URL_IN_SRCSET_RE = /https?:\/\/[^\s,]+/i;
+const TRANSPARENT_GIF_DATA_URI =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+
+function stripRemoteCssUrls(css: string): { value: string; blocked: boolean } {
+  let blocked = false;
+  const value = css.replace(/url\(\s*(['"]?)\s*https?:\/\/[^)]+\)/gi, () => {
+    blocked = true;
+    return 'none';
+  });
+  return { value, blocked };
+}
 
 export const HEIGHT_REPORTER_SCRIPT =
   '(function(){var last=0;function report(){var r=document.getElementById("__qm_root");var h=r?Math.ceil(r.getBoundingClientRect().height):Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0);if(h>0&&h!==last){last=h;parent.postMessage({type:"quartz-mail:height",height:h},"*");}}function wireCopy(){var pres=document.querySelectorAll("#__qm_root pre");for(var i=0;i<pres.length;i++){var p=pres[i];if(p.dataset.qmCopy)continue;p.dataset.qmCopy="1";var txt=(p.querySelector("code")||p).innerText||"";p.style.position="relative";var b=document.createElement("button");b.type="button";b.className="__qm_copy_btn";b.textContent="Copy";(function(t,btn){btn.addEventListener("click",function(){parent.postMessage({type:"quartz-mail:copy",text:t},"*");btn.textContent="Copied";setTimeout(function(){btn.textContent="Copy";},1500);});})(txt,b);p.appendChild(b);}}window.addEventListener("load",report);if(window.ResizeObserver){var el=document.getElementById("__qm_root")||document.documentElement;new ResizeObserver(report).observe(el);}wireCopy();report();})();';
@@ -70,55 +81,90 @@ export function prepareEmailIframeDoc(
   let hasBlockedRemoteImages = false;
   const usedInlineCids = new Set<string>();
 
-  // Sanitize first with DOMPurify (keep <style> inside sandboxed iframe, strip all scripts/events/forms)
-  const clean = DOMPurify.sanitize(rawHtml, {
-    USE_PROFILES: { html: true },
-    ADD_TAGS: ['style'],
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
-    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'formaction'],
-    ALLOW_UNKNOWN_PROTOCOLS: true, // needed so cid: isn't stripped before our rewrite pass
-  });
+  // Single DOMPurify pass with a scoped afterSanitizeAttributes hook (removed in finally).
+  // Eliminates post-sanitize regex passes over serialized HTML.
+  const sanitizeHook = (node: Element) => {
+    const tag = node.tagName.toLowerCase();
 
-  // Rewrite cid: images, block remote images, and force external links to target=_blank
-  let processed = clean;
-
-  // Rewrite <img src="..."> and <source srcset="...">
-  processed = processed.replace(
-    /(<(?:img|source)\b[^>]*?\bsrc\s*=\s*)(["'])([^"']*)\2/gi,
-    (_full, prefix: string, quote: string, src: string) => {
-      const trimmed = src.trim();
-      if (trimmed.toLowerCase().startsWith('cid:')) {
-        const cid = trimmed.slice(4).replace(/^<|>$/g, '').trim().toLowerCase();
-        const mapped = options.cidMap.get(cid);
-        if (mapped) {
-          usedInlineCids.add(cid);
-          return `${prefix}${quote}${mapped}${quote}`;
-        }
-        return `${prefix}${quote}${quote}`;
-      }
-      if (REMOTE_URL_RE.test(trimmed)) {
-        if (!options.allowRemoteImages) {
+    if (!options.allowRemoteImages) {
+      if (tag === 'style' && node.textContent) {
+        const stripped = stripRemoteCssUrls(node.textContent);
+        if (stripped.blocked) {
           hasBlockedRemoteImages = true;
-          return `${prefix}${quote}data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==${quote} data-blocked-src=${quote}${trimmed}${quote}`;
+          node.textContent = stripped.value;
         }
       }
-      return `${prefix}${quote}${trimmed}${quote}`;
-    },
-  );
+      const styleAttr = node.getAttribute('style');
+      if (styleAttr) {
+        const stripped = stripRemoteCssUrls(styleAttr);
+        if (stripped.blocked) {
+          hasBlockedRemoteImages = true;
+          node.setAttribute('style', stripped.value);
+        }
+      }
+    }
 
-  // Strip remote CSS url(...) if remote images are blocked
-  if (!options.allowRemoteImages && CSS_REMOTE_URL_RE.test(processed)) {
-    hasBlockedRemoteImages = true;
-    processed = processed.replace(CSS_REMOTE_URL_RE, 'none');
+    if (tag === 'img' || tag === 'source') {
+      const rawSrc = node.getAttribute('src');
+      if (rawSrc !== null) {
+        const trimmed = rawSrc.trim();
+        if (trimmed.toLowerCase().startsWith('cid:')) {
+          const cid = trimmed.slice(4).replace(/^<|>$/g, '').trim().toLowerCase();
+          const mapped = options.cidMap.get(cid);
+          if (mapped) {
+            usedInlineCids.add(cid);
+            node.setAttribute('src', mapped);
+          } else {
+            node.setAttribute('src', '');
+          }
+        } else if (REMOTE_URL_RE.test(trimmed)) {
+          if (!options.allowRemoteImages) {
+            hasBlockedRemoteImages = true;
+            node.setAttribute('src', TRANSPARENT_GIF_DATA_URI);
+            node.setAttribute('data-blocked-src', trimmed);
+          } else {
+            node.setAttribute('src', trimmed);
+          }
+        }
+      }
+
+      if (!options.allowRemoteImages) {
+        const rawSrcset = node.getAttribute('srcset');
+        if (rawSrcset !== null) {
+          const blockedMatch = REMOTE_URL_IN_SRCSET_RE.exec(rawSrcset);
+          if (blockedMatch) {
+            hasBlockedRemoteImages = true;
+            node.removeAttribute('srcset');
+            if (!node.hasAttribute('data-blocked-src')) {
+              node.setAttribute('data-blocked-src', blockedMatch[0]);
+            }
+            if (!node.hasAttribute('src')) {
+              node.setAttribute('src', TRANSPARENT_GIF_DATA_URI);
+            }
+          }
+        }
+      }
+    }
+
+    if (tag === 'a' && node.hasAttribute('href')) {
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    }
+  };
+
+  let processed: string;
+  DOMPurify.addHook('afterSanitizeAttributes', sanitizeHook);
+  try {
+    processed = DOMPurify.sanitize(rawHtml, {
+      USE_PROFILES: { html: true },
+      ADD_TAGS: ['style'],
+      FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
+      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'formaction'],
+      ALLOW_UNKNOWN_PROTOCOLS: true, // needed so cid: isn't stripped before our hook runs
+    });
+  } finally {
+    DOMPurify.removeHook('afterSanitizeAttributes', sanitizeHook);
   }
-
-  // Ensure links open in a new tab safely
-  processed = processed.replace(/<a\b([^>]*)>/gi, (_full, attrs: string) => {
-    const cleaned = attrs
-      .replace(/\btarget\s*=\s*["'][^"']*["']/gi, '')
-      .replace(/\brel\s*=\s*["'][^"']*["']/gi, '');
-    return `<a${cleaned} target="_blank" rel="noopener noreferrer">`;
-  });
 
   let originToken = "'self'";
   const candidateOrigin = options.appOrigin ?? getDefaultOrigin();
