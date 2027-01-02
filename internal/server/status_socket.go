@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -83,6 +84,24 @@ type cachedThreadMeta struct {
 	CachedAt      time.Time
 }
 
+const maxThreadCacheEntries = 256
+
+type threadCacheEntry struct {
+	key  string
+	meta cachedThreadMeta
+}
+
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type sessionFlight struct {
+	done chan struct{}
+	sess *statusJmapSession
+	err  error
+}
+
 // StatusSocketServer exposes a strictly-scoped local Unix socket allowing trusted
 // local agents (e.g. quartz-go) to set qz-* keywords and manage $draft+qz-progress
 // drafts on matching threads without ever granting access to mailbox credentials
@@ -93,10 +112,14 @@ type StatusSocketServer struct {
 	authHeader string
 	webPush    *WebPushManager
 
-	opMu        sync.Mutex
-	mu          sync.Mutex
-	session     *statusJmapSession
-	threadCache map[string]cachedThreadMeta
+	msgMuLock sync.Mutex
+	msgMus    map[string]*keyedMutexEntry
+
+	mu            sync.Mutex
+	session       *statusJmapSession
+	sessionFlight *sessionFlight
+	threadCache   map[string]*list.Element
+	threadLRU     *list.List
 }
 
 func NewStatusSocketServer(cfg ServerConfig) *StatusSocketServer {
@@ -105,18 +128,89 @@ func NewStatusSocketServer(cfg ServerConfig) *StatusSocketServer {
 
 func NewStatusSocketServerWithPush(cfg ServerConfig, webPush *WebPushManager) *StatusSocketServer {
 	token := base64.StdEncoding.EncodeToString([]byte(cfg.JmapUsername + ":" + cfg.JmapPassword))
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 32
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
 	return &StatusSocketServer{
 		cfg: cfg,
 		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 		authHeader:  "Basic " + token,
 		webPush:     webPush,
-		threadCache: make(map[string]cachedThreadMeta),
+		msgMus:      make(map[string]*keyedMutexEntry),
+		threadCache: make(map[string]*list.Element),
+		threadLRU:   list.New(),
 	}
+}
+
+func (s *StatusSocketServer) lockMessage(rfcMsgID string) func() {
+	key := strings.ToLower(stripAngleBrackets(rfcMsgID))
+	s.msgMuLock.Lock()
+	entry, ok := s.msgMus[key]
+	if !ok {
+		entry = &keyedMutexEntry{}
+		s.msgMus[key] = entry
+	}
+	entry.refs++
+	s.msgMuLock.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.msgMuLock.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(s.msgMus, key)
+		}
+		s.msgMuLock.Unlock()
+	}
+}
+
+func (s *StatusSocketServer) getCachedThread(cleanID string) (cachedThreadMeta, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	elem, ok := s.threadCache[cleanID]
+	if !ok {
+		return cachedThreadMeta{}, false
+	}
+	entry := elem.Value.(*threadCacheEntry)
+	if time.Since(entry.meta.CachedAt) >= 10*time.Minute {
+		s.threadLRU.Remove(elem)
+		delete(s.threadCache, cleanID)
+		return cachedThreadMeta{}, false
+	}
+	s.threadLRU.MoveToFront(elem)
+	return entry.meta, true
+}
+
+func (s *StatusSocketServer) putCachedThread(cleanID string, meta cachedThreadMeta) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.threadCache[cleanID]; ok {
+		entry := elem.Value.(*threadCacheEntry)
+		entry.meta = meta
+		s.threadLRU.MoveToFront(elem)
+		return
+	}
+	for s.threadLRU.Len() >= maxThreadCacheEntries {
+		oldest := s.threadLRU.Back()
+		if oldest == nil {
+			break
+		}
+		s.threadLRU.Remove(oldest)
+		delete(s.threadCache, oldest.Value.(*threadCacheEntry).key)
+	}
+	elem := s.threadLRU.PushFront(&threadCacheEntry{
+		key:  cleanID,
+		meta: meta,
+	})
+	s.threadCache[cleanID] = elem
 }
 
 func writeStatusJSON(w http.ResponseWriter, code int, v any) {
@@ -373,6 +467,15 @@ func (s *StatusSocketServer) getWithInternalRedirects(ctx context.Context, rawUR
 	return nil, fmt.Errorf("too many redirects discovering jmap session")
 }
 
+func jmapRawStringIs(raw json.RawMessage, target string) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == len(target)+2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return string(raw[1:len(raw)-1]) == target
+	}
+	var s string
+	return json.Unmarshal(raw, &s) == nil && s == target
+}
+
 func (s *StatusSocketServer) discoverSession(ctx context.Context) (*statusJmapSession, error) {
 	s.mu.Lock()
 	if s.session != nil && time.Since(s.session.FetchedAt) < 5*time.Minute {
@@ -380,8 +483,59 @@ func (s *StatusSocketServer) discoverSession(ctx context.Context) (*statusJmapSe
 		s.mu.Unlock()
 		return sess, nil
 	}
+	if flight := s.sessionFlight; flight != nil {
+		s.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.sess, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	flight := &sessionFlight{done: make(chan struct{})}
+	s.sessionFlight = flight
 	s.mu.Unlock()
 
+	timeout := s.httpClient.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	go func() {
+		var (
+			sess *statusJmapSession
+			err  error
+		)
+		defer func() {
+			flight.sess = sess
+			flight.err = err
+			s.mu.Lock()
+			if err == nil && sess != nil {
+				s.session = sess
+			}
+			if s.sessionFlight == flight {
+				s.sessionFlight = nil
+			}
+			s.mu.Unlock()
+			close(flight.done)
+		}()
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		sess, err = s.fetchSession(flightCtx)
+	}()
+
+	select {
+	case <-flight.done:
+		return flight.sess, flight.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *StatusSocketServer) fetchSession(ctx context.Context) (*statusJmapSession, error) {
 	resp, err := s.getWithInternalRedirects(ctx, s.cfg.StalwartInternalURL+"/.well-known/jmap")
 	if err != nil {
 		return nil, err
@@ -412,14 +566,13 @@ func (s *StatusSocketServer) discoverSession(ctx context.Context) (*statusJmapSe
 	var draftsID string
 	for _, r := range mbResp {
 		if len(r) >= 2 {
-			raw, _ := json.Marshal(r[1])
 			var list struct {
 				List []struct {
 					ID   string `json:"id"`
 					Role string `json:"role"`
 				} `json:"list"`
 			}
-			if json.Unmarshal(raw, &list) == nil {
+			if json.Unmarshal(r[1], &list) == nil {
 				for _, mb := range list.List {
 					if mb.Role == "drafts" {
 						draftsID = mb.ID
@@ -429,19 +582,15 @@ func (s *StatusSocketServer) discoverSession(ctx context.Context) (*statusJmapSe
 			}
 		}
 	}
-	sess := &statusJmapSession{
+	return &statusJmapSession{
 		APIURL:    apiURLInternal,
 		AccountID: accountID,
 		DraftsID:  draftsID,
 		FetchedAt: time.Now(),
-	}
-	s.mu.Lock()
-	s.session = sess
-	s.mu.Unlock()
-	return sess, nil
+	}, nil
 }
 
-func (s *StatusSocketServer) jmapCall(ctx context.Context, apiURL string, calls [][]any) ([][]any, error) {
+func (s *StatusSocketServer) jmapCall(ctx context.Context, apiURL string, calls [][]any) ([][]json.RawMessage, error) {
 	bodyBytes, err := json.Marshal(map[string]any{
 		"using":       []string{"urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"},
 		"methodCalls": calls,
@@ -464,37 +613,30 @@ func (s *StatusSocketServer) jmapCall(ctx context.Context, apiURL string, calls 
 		return nil, fmt.Errorf("jmap call HTTP %d", resp.StatusCode)
 	}
 	var out struct {
-		MethodResponses [][]any `json:"methodResponses"`
+		MethodResponses [][]json.RawMessage `json:"methodResponses"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
 	for _, r := range out.MethodResponses {
-		if len(r) >= 2 {
-			if name, _ := r[0].(string); name == "error" {
-				raw, _ := json.Marshal(r[1])
-				return nil, fmt.Errorf("jmap method error: %s", string(raw))
-			}
+		if len(r) >= 2 && jmapRawStringIs(r[0], "error") {
+			return nil, fmt.Errorf("jmap method error: %s", string(r[1]))
 		}
 	}
 	return out.MethodResponses, nil
 }
 
-func checkEmailSetErrors(resps [][]any) error {
+func checkEmailSetErrors(resps [][]json.RawMessage) error {
 	for _, r := range resps {
-		if len(r) < 2 {
+		if len(r) < 2 || !jmapRawStringIs(r[0], "Email/set") {
 			continue
 		}
-		if name, _ := r[0].(string); name != "Email/set" {
-			continue
-		}
-		raw, _ := json.Marshal(r[1])
 		var res struct {
-			NotCreated   map[string]any `json:"notCreated"`
-			NotUpdated   map[string]any `json:"notUpdated"`
-			NotDestroyed map[string]any `json:"notDestroyed"`
+			NotCreated   map[string]json.RawMessage `json:"notCreated"`
+			NotUpdated   map[string]json.RawMessage `json:"notUpdated"`
+			NotDestroyed map[string]json.RawMessage `json:"notDestroyed"`
 		}
-		if json.Unmarshal(raw, &res) == nil {
+		if json.Unmarshal(r[1], &res) == nil {
 			if len(res.NotCreated) > 0 {
 				b, _ := json.Marshal(res.NotCreated)
 				return fmt.Errorf("jmap Email/set notCreated: %s", string(b))
@@ -504,12 +646,13 @@ func checkEmailSetErrors(resps [][]any) error {
 				return fmt.Errorf("jmap Email/set notUpdated: %s", string(b))
 			}
 			if len(res.NotDestroyed) > 0 {
-				realErrs := make(map[string]any)
+				realErrs := make(map[string]json.RawMessage)
 				for id, rawErr := range res.NotDestroyed {
-					if m, ok := rawErr.(map[string]any); ok {
-						if typ, _ := m["type"].(string); typ == "notFound" {
-							continue
-						}
+					var errObj struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(rawErr, &errObj) == nil && errObj.Type == "notFound" {
+						continue
 					}
 					realErrs[id] = rawErr
 				}
@@ -542,10 +685,8 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 
 	// Fast path: reuse cached thread metadata (avoids Email/query on every progress step)
 	// while still fetching fresh thread member IDs + progress drafts in 1 JMAP call.
-	s.mu.Lock()
-	cached, hasCached := s.threadCache[cleanID]
-	s.mu.Unlock()
-	if hasCached && time.Since(cached.CachedAt) < 10*time.Minute && cached.ThreadID != "" {
+	cached, hasCached := s.getCachedThread(cleanID)
+	if hasCached && cached.ThreadID != "" {
 		resps, err := s.jmapCall(ctx, sess.APIURL, [][]any{
 			{
 				"Thread/get",
@@ -577,15 +718,14 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 				if len(r) < 3 {
 					continue
 				}
-				if tag, _ := r[2].(string); tag == "m" {
-					raw, _ := json.Marshal(r[1])
+				if jmapRawStringIs(r[2], "m") {
 					var m struct {
 						List []struct {
 							ID       string          `json:"id"`
 							Keywords map[string]bool `json:"keywords"`
 						} `json:"list"`
 					}
-					if json.Unmarshal(raw, &m) == nil {
+					if json.Unmarshal(r[1], &m) == nil {
 						for _, item := range m.List {
 							out.AllEmailIDs = append(out.AllEmailIDs, item.ID)
 							if item.Keywords["$draft"] && item.Keywords["qz-progress"] {
@@ -619,11 +759,10 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 			return nil, err
 		}
 		if len(resps) > 0 && len(resps[0]) >= 2 {
-			raw, _ := json.Marshal(resps[0][1])
 			var q struct {
 				IDs []string `json:"ids"`
 			}
-			if json.Unmarshal(raw, &q) == nil && len(q.IDs) > 0 {
+			if json.Unmarshal(resps[0][1], &q) == nil && len(q.IDs) > 0 {
 				foundID = q.IDs[0]
 				break
 			}
@@ -654,20 +793,16 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 		})
 		if err == nil {
 			for _, r := range recentResps {
-				if len(r) < 3 {
+				if len(r) < 3 || !jmapRawStringIs(r[2], "re") {
 					continue
 				}
-				if tag, _ := r[2].(string); tag != "re" {
-					continue
-				}
-				raw, _ := json.Marshal(r[1])
 				var list struct {
 					List []struct {
 						ID        string   `json:"id"`
 						MessageID []string `json:"messageId"`
 					} `json:"list"`
 				}
-				if json.Unmarshal(raw, &list) == nil {
+				if json.Unmarshal(r[1], &list) == nil {
 					for _, item := range list.List {
 						for _, mid := range item.MessageID {
 							if strings.EqualFold(stripAngleBrackets(mid), cleanID) {
@@ -727,10 +862,7 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 		if len(r) < 3 {
 			continue
 		}
-		tag, _ := r[2].(string)
-		raw, _ := json.Marshal(r[1])
-		switch tag {
-		case "e":
+		if jmapRawStringIs(r[2], "e") {
 			var e struct {
 				List []struct {
 					ID         string   `json:"id"`
@@ -740,7 +872,7 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 					References []string `json:"references"`
 				} `json:"list"`
 			}
-			if json.Unmarshal(raw, &e) == nil && len(e.List) > 0 {
+			if json.Unmarshal(r[1], &e) == nil && len(e.List) > 0 {
 				out.ThreadID = e.List[0].ThreadID
 				out.Subject = e.List[0].Subject
 				if len(e.List[0].MessageID) > 0 {
@@ -748,14 +880,14 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 				}
 				out.References = e.List[0].References
 			}
-		case "m":
+		} else if jmapRawStringIs(r[2], "m") {
 			var m struct {
 				List []struct {
 					ID       string          `json:"id"`
 					Keywords map[string]bool `json:"keywords"`
 				} `json:"list"`
 			}
-			if json.Unmarshal(raw, &m) == nil {
+			if json.Unmarshal(r[1], &m) == nil {
 				for _, item := range m.List {
 					out.AllEmailIDs = append(out.AllEmailIDs, item.ID)
 					if item.Keywords["$draft"] && item.Keywords["qz-progress"] {
@@ -769,30 +901,25 @@ func (s *StatusSocketServer) lookupThreadByMessageID(ctx context.Context, sess *
 		out.AllEmailIDs = []string{foundID}
 	}
 	if out.ThreadID != "" {
-		s.mu.Lock()
-		if len(s.threadCache) > 256 {
-			s.threadCache = make(map[string]cachedThreadMeta)
-		}
-		s.threadCache[cleanID] = cachedThreadMeta{
+		s.putCachedThread(cleanID, cachedThreadMeta{
 			TargetEmailID: out.TargetEmailID,
 			ThreadID:      out.ThreadID,
 			Subject:       out.Subject,
 			RFCMessageID:  out.RFCMessageID,
 			References:    out.References,
 			CachedAt:      time.Now(),
-		}
-		s.mu.Unlock()
+		})
 	}
 	return out, nil
 }
 
 func (s *StatusSocketServer) setThreadStatus(ctx context.Context, rfcMsgID, status string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
 	}
+	unlock := s.lockMessage(rfcMsgID)
+	defer unlock()
 	lookup, err := s.lookupThreadByMessageID(ctx, sess, rfcMsgID)
 	if err != nil {
 		return err
@@ -894,8 +1021,6 @@ func formatProgressDraftBody(req ProgressDraftRequest) string {
 }
 
 func (s *StatusSocketServer) upsertProgressDraft(ctx context.Context, req ProgressDraftRequest) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
@@ -903,6 +1028,8 @@ func (s *StatusSocketServer) upsertProgressDraft(ctx context.Context, req Progre
 	if sess.DraftsID == "" {
 		return fmt.Errorf("drafts mailbox not found")
 	}
+	unlock := s.lockMessage(req.RFCMessageID)
+	defer unlock()
 	lookup, err := s.lookupThreadByMessageID(ctx, sess, req.RFCMessageID)
 	if err != nil {
 		return err
@@ -1028,12 +1155,12 @@ func (s *StatusSocketServer) upsertProgressDraft(ctx context.Context, req Progre
 }
 
 func (s *StatusSocketServer) deleteProgressDrafts(ctx context.Context, rfcMsgID string) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	sess, err := s.discoverSession(ctx)
 	if err != nil {
 		return err
 	}
+	unlock := s.lockMessage(rfcMsgID)
+	defer unlock()
 	lookup, err := s.lookupThreadByMessageID(ctx, sess, rfcMsgID)
 	if err != nil {
 		return err
