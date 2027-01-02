@@ -380,6 +380,18 @@ func TestStartStatusSocketWithServer_PeerUIDLinux(t *testing.T) {
 	}
 }
 
+func TestCheckPeerUIDUnsupported_FailClosed(t *testing.T) {
+	if err := checkPeerUIDUnsupported("darwin", 501); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("expected fail-closed error when allowedUID >= 0 on unsupported OS, got %v", err)
+	}
+	if err := checkPeerUIDUnsupported("darwin", 0); err == nil {
+		t.Fatal("expected fail-closed error when allowedUID == 0 on unsupported OS")
+	}
+	if err := checkPeerUIDUnsupported("darwin", -1); err != nil {
+		t.Fatalf("expected nil when allowedUID < 0 (protected by 0600 socket mode), got %v", err)
+	}
+}
+
 func TestCheckEmailSetErrors(t *testing.T) {
 	// Clean response -> nil
 	if err := checkEmailSetErrors([][]any{

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -183,6 +184,13 @@ func (l *peerCheckedListener) Accept() (net.Conn, error) {
 	}
 }
 
+func checkPeerUIDUnsupported(goos string, allowedUID int) error {
+	if allowedUID >= 0 {
+		return fmt.Errorf("status socket peer UID verification is not supported on %s", goos)
+	}
+	return nil
+}
+
 // StartStatusSocket binds the Unix domain socket and serves until ctx is canceled.
 func StartStatusSocket(ctx context.Context, cfg ServerConfig, webPush *WebPushManager) error {
 	return StartStatusSocketWithServer(ctx, cfg, NewStatusSocketServerWithPush(cfg, webPush))
@@ -194,10 +202,20 @@ func StartStatusSocketWithServer(ctx context.Context, cfg ServerConfig, statusSr
 	if sockPath == "" {
 		return nil
 	}
+	if !statusSocketHasPeerAuth && cfg.StatusSocketAllowedUID >= 0 {
+		return checkPeerUIDUnsupported(runtime.GOOS, cfg.StatusSocketAllowedUID)
+	}
 	if statusSrv == nil {
 		statusSrv = NewStatusSocketServer(cfg)
 	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+	dirMode := os.FileMode(0o700)
+	sockMode := os.FileMode(0o600)
+	if statusSocketHasPeerAuth && cfg.StatusSocketAllowedUID >= 0 {
+		// Allow local non-root peers to connect; SO_PEERCRED enforces the exact UID.
+		dirMode = 0o755
+		sockMode = 0o666
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), dirMode); err != nil {
 		return fmt.Errorf("create status socket dir: %w", err)
 	}
 	_ = os.Remove(sockPath)
@@ -206,8 +224,7 @@ func StartStatusSocketWithServer(ctx context.Context, cfg ServerConfig, statusSr
 	if err != nil {
 		return fmt.Errorf("listen status socket %s: %w", sockPath, err)
 	}
-	// Allow local non-root peers to connect; SO_PEERCRED enforces the exact UID.
-	if err := os.Chmod(sockPath, 0o666); err != nil {
+	if err := os.Chmod(sockPath, sockMode); err != nil {
 		_ = rawLn.Close()
 		return fmt.Errorf("chmod status socket: %w", err)
 	}

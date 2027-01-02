@@ -471,8 +471,14 @@ export function useMailApp() {
     let cancelled = false;
     (async () => {
       try {
+        const metaBase = document.querySelector('meta[name="qm-base-path"]')?.getAttribute('content');
         const injectedBase = (window as unknown as { __QM_BASE_PATH__?: unknown }).__QM_BASE_PATH__;
-        const rawBase = typeof injectedBase === 'string' ? injectedBase : import.meta.env.BASE_URL;
+        const rawBase =
+          metaBase !== null && metaBase !== undefined
+            ? metaBase
+            : typeof injectedBase === 'string'
+              ? injectedBase
+              : import.meta.env.BASE_URL;
         const basePath = rawBase === './' ? '' : rawBase.replace(/\/+$/, '');
         const boot = await fetchBootstrap(basePath);
         if (cancelled) return;

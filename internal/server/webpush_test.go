@@ -316,6 +316,7 @@ func TestWebPushHandlers(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.httpClient = pushSrv.Client()
+	m.allowPrivateEndpoints = true
 
 	// 1. GET /api/push/vapid-key
 	rec := httptest.NewRecorder()
@@ -427,6 +428,7 @@ func TestWebPushBroadcastAsync_DeliveryAndPruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.httpClient = pushSrv.Client()
+	m.allowPrivateEndpoints = true
 
 	subOK, uaPrivOK, authOK := makeTestSubscription(t, pushSrv.URL+"/push/ok")
 	sub404, _, _ := makeTestSubscription(t, pushSrv.URL+"/push/notfound")
@@ -508,5 +510,91 @@ func TestWebPushBroadcastAsync_DeliveryAndPruning(t *testing.T) {
 	}
 	if _, ok := reloaded.subscriptions[subOK.Endpoint]; !ok {
 		t.Fatal("expected /push/ok subscription to remain persisted")
+	}
+}
+
+func TestWebPushCorruptStateNotOverwritten(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"corrupt json", "{not valid json"},
+		{"missing keys", `{"vapid_private_d":"","vapid_public":"","subscriptions":[]}`},
+		{"invalid key", `{"vapid_private_d":"!!!","vapid_public":"abc","subscriptions":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statePath := filepath.Join(t.TempDir(), "webpush.json")
+			if err := os.WriteFile(statePath, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m, err := NewWebPushManager("user@example.com", statePath)
+			if err == nil || m != nil {
+				t.Fatalf("expected error for %s, got m=%v err=%v", tc.name, m, err)
+			}
+			after, readErr := os.ReadFile(statePath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(after) != tc.body {
+				t.Fatalf("webpush.json was overwritten!\ngot:  %q\nwant: %q", string(after), tc.body)
+			}
+		})
+	}
+}
+
+func TestWebPushSubscribeSSRFValidation(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "webpush.json")
+	m, err := NewWebPushManager("user@example.com", statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify redirects are disabled on default push HTTP client
+	if rerr := m.httpClient.CheckRedirect(nil, nil); rerr != http.ErrUseLastResponse {
+		t.Fatalf("expected CheckRedirect to return http.ErrUseLastResponse, got %v", rerr)
+	}
+
+	// Verify DialContext rejects loopback/link-local/private addresses even if DNS resolves to them
+	tr := m.httpClient.Transport.(*http.Transport)
+	for _, addr := range []string{"127.0.0.1:443", "169.254.169.254:443", "10.0.0.1:443", "[::1]:443"} {
+		if _, derr := tr.DialContext(t.Context(), "tcp", addr); derr == nil || !strings.Contains(derr.Error(), "disallowed IP") {
+			t.Fatalf("expected DialContext to block %q, got %v", addr, derr)
+		}
+	}
+
+	blockedEndpoints := []string{
+		"http://fcm.googleapis.com/fcm/send/1",
+		"https://127.0.0.1/push",
+		"https://127.0.0.1:8443/push",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://10.0.0.1/push",
+		"https://172.16.0.1/push",
+		"https://192.168.1.1/push",
+		"https://0.0.0.0/push",
+		"https://100.64.0.1/push",
+		"https://[::1]/push",
+		"https://[::ffff:127.0.0.1]/push",
+		"https://localhost/push",
+		"https://sub.localhost/push",
+		"https://user:pass@fcm.googleapis.com/push",
+	}
+	for _, ep := range blockedEndpoints {
+		sub, _, _ := makeTestSubscription(t, ep)
+		body, _ := json.Marshal(sub)
+		rec := httptest.NewRecorder()
+		m.HandleSubscribe(rec, httptest.NewRequest(http.MethodPost, "/api/push/subscribe", bytes.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for blocked endpoint %q, got %d: %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Public HTTPS endpoint still accepted
+	validSub, _, _ := makeTestSubscription(t, "https://fcm.googleapis.com/fcm/send/token-ok")
+	body, _ := json.Marshal(validSub)
+	rec := httptest.NewRecorder()
+	m.HandleSubscribe(rec, httptest.NewRequest(http.MethodPost, "/api/push/subscribe", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid public endpoint, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

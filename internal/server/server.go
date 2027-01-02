@@ -8,6 +8,7 @@ import (
 	"html"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +16,11 @@ import (
 	"time"
 )
 
-const defaultCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+// themeBootScriptHash is the base64 SHA-256 hash of the inline color-scheme
+// boot <script> in index.html. TestDefaultCSPPinsIndexThemeScript keeps it in sync.
+const themeBootScriptHash = "sha256-+fAEB56GLu6JxngQFQtQ+x5Twvavuu9SvHZ2L+ykP7Q="
+
+const defaultCSP = "default-src 'self'; script-src 'self' '" + themeBootScriptHash + "'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
 	"object-src 'none'; base-uri 'self'; frame-src 'self'; frame-ancestors 'none'; form-action 'self'"
 
@@ -69,7 +74,10 @@ func NewWithAssets(cfg ServerConfig, embedded fs.FS) *Server {
 	if dir := strings.TrimSpace(cfg.StateDir); dir != "" {
 		statePath = filepath.Join(dir, "webpush.json")
 	}
-	webPush, _ := NewWebPushManager(cfg.JmapUsername, statePath)
+	webPush, wpErr := NewWebPushManager(cfg.JmapUsername, statePath)
+	if wpErr != nil {
+		log.Printf("ERROR: webpush disabled — failed to initialize %s: %v", statePath, wpErr)
+	}
 	statusSrv := NewStatusSocketServerWithPush(cfg, webPush)
 	basePath := cfg.BasePath
 
@@ -176,12 +184,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
-// injectBasePath injects a <base href="..."> tag and window.__QM_BASE_PATH__
-// into index.html so prebuilt binaries work under any runtime --base-path.
+// injectBasePath injects a <base href="..."> tag and <meta name="qm-base-path">
+// into index.html so prebuilt binaries work under any runtime --base-path
+// without requiring 'unsafe-inline' in script-src.
 func injectBasePath(rawHTML []byte, basePath string) []byte {
 	baseHref := basePath + "/"
-	encodedBase, _ := json.Marshal(basePath)
-	snippet := fmt.Sprintf(`<base href="%s" /><script>window.__QM_BASE_PATH__=%s;</script>`, html.EscapeString(baseHref), string(encodedBase))
+	snippet := fmt.Sprintf(`<base href="%s" /><meta name="qm-base-path" content="%s" />`, html.EscapeString(baseHref), html.EscapeString(basePath))
 
 	s := string(rawHTML)
 	if idx := strings.Index(strings.ToLower(s), "<head>"); idx >= 0 {

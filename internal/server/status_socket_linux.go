@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+const statusSocketHasPeerAuth = true
+
 func checkPeerUID(conn net.Conn, allowedUID int) error {
 	if allowedUID < 0 {
 		return nil
