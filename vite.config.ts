@@ -16,9 +16,19 @@ export default defineConfig(({ command }) => {
       target: 'esnext',
       rollupOptions: {
         output: {
-          manualChunks: {
-            react: ['react', 'react-dom'],
-            sanitizer: ['dompurify'],
+          manualChunks(id) {
+            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+              return 'react';
+            }
+            if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) {
+              return 'icons';
+            }
+            if (/[\\/]node_modules[\\/]dompurify[\\/]/.test(id)) {
+              return 'sanitizer';
+            }
+            if (/[\\/]node_modules[\\/]marked[\\/]/.test(id)) {
+              return 'markdown';
+            }
           },
         },
       },
